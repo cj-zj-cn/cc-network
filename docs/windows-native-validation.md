@@ -9,6 +9,7 @@
 | 测试 | 计算分配 | 结果 |
 | --- | --- | --- |
 | 3B，整模与双进程对照 | 18 + 18，共用一张显卡 | 算术题答案均为 42，传送 135,168 字节的隐藏状态 |
+| 3B，原生客户端双向提问 | 18 + 18，共用一张显卡 | 两个桌面窗口分别得到 42、31。应用自检在直连、打洞、加密中继三种回环路径均通过双向提问和生成中断测试 |
 | 3B，非对称分层 | 13 + 23，共用一张显卡 | 中文列出星期一到星期日，清空缓存后处理 189 token 输入，两次 token 序列均与整模一致 |
 | 14B，离线数值对照 | 18 + 30，两段均使用 CPU | 算术题答案与整模一致 |
 | 14B，两个独立身份，加密中继 | 前 18 层用 Vulkan，后 30 层用 CPU | 各自核对文件并加载，输出 42。层间共传 337,920 字节，不含加密、控制和返回消息 |
@@ -25,6 +26,10 @@ CPU 只用于开发者对照实验。桌面组队要求两端实际用 GPU 执�
 ```powershell
 python scripts/check_shard.py "D:\Models\Qwen2.5-3B-Instruct-Q4_K_M.gguf" --exe ".\dist\split\cc-split.exe" --cut 18
 python scripts/check_shard.py "D:\Models\Qwen2.5-14B-Instruct-Q4_K_M.gguf" --exe ".\dist\split\cc-split.exe" --cut 18 --cpu
+foreach ($route in 'direct','punch','relay') {
+    python scripts/check_paired.py "D:\Models\Qwen2.5-3B-Instruct-Q4_K_M.gguf" --cut 18 --route $route
+    if ($LASTEXITCODE) { throw "Failed on $route" }
+}
 python -m pytest tests/cluster/test_peer.py tests/cluster/test_peer_routes.py tests/cluster/test_shard.py tests/cluster/test_split_runtime.py -q -rs
 ```
 
