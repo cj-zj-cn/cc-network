@@ -228,13 +228,18 @@ def main():
     root = tk.Tk()
     Lobby(root)
     if args.check:
+        from mycellm.cluster.paired_ui import open_paired
+
         root.withdraw()
         local = tk.Toplevel(root)
         local.withdraw()
         Window(local)
+        paired = open_paired(root)
+        paired.window.withdraw()
         root.update_idletasks()
+        paired.close()
         root.destroy()
-        result = {"ledger": check_ledger(), "window": "ok", "lobby": "ok"}
+        result = {"ledger": check_ledger(), "window": "ok", "lobby": "ok", "paired": "ok"}
         if args.model:
             parts = []
             result["usage"] = asyncio.run(ask(args.model, "Return only the number 17 + 25.", parts.append))

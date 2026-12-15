@@ -325,6 +325,8 @@ class Lobby:
         label(head, "CC Network", "white", 22, True).pack(side="left")
         label(head, "模型大厅   /   私有小组", "#a6e2d8", 15).pack(side="left", padx=26)
         button(head, "本机推理与账本", self.local).pack(side="right")
+        self.paired_btn = button(head, "原生双机推理", self.paired, True)
+        self.paired_btn.pack(side="right", padx=10)
         self.status = tk.StringVar(root, "尚未连接   ·   不自动监听、定位或共享显卡")
         label(root, self.status, TEAL, 14, True, width=1).pack(
             side="bottom", fill="x", padx=20, pady=9
@@ -344,6 +346,11 @@ class Lobby:
         self._offline()
         root.after(50, self._drain)
         root.after(1500, self._poll)
+
+    def paired(self):
+        from .paired_ui import open_paired
+
+        open_paired(self.root)
 
     def local(self):
         from mycellm.cc_windows import Window
@@ -631,7 +638,7 @@ class Lobby:
 
     def _drain(self):
         if self.closing:
-            if self.thread and self.thread.is_alive():
+            if (self.thread and self.thread.is_alive()) or getattr(self.root, "_cc_paired", None):
                 self.root.after(50, self._drain)
             else:
                 self.root.destroy()
@@ -836,8 +843,14 @@ class Lobby:
         if self.closing:
             return
         self.abort()
+        paired = getattr(self.root, "_cc_paired", None)
+        if paired:
+            paired.close()
         if not self.thread:
-            self.root.destroy()
+            if getattr(self.root, "_cc_paired", None):
+                self.closing = True
+            else:
+                self.root.destroy()
             return
         owner = self.session or self.stopping
         if owner:
