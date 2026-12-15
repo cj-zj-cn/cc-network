@@ -286,6 +286,8 @@ class Paired:
             self._requested.clear()
             self._busy = False
             self._emit("idle", None)
+        # The caller can retain the last completed answer while we release the GPU.
+        self._emit("quota", answer)
 
     async def _load(self):
         model, offer, w = self._model, self._offer, self._wire

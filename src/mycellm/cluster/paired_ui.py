@@ -165,6 +165,7 @@ class _PairedWindow:
         self.closing = self.stopping = self.confirming = self.sharing = False
         self.ready = self.busy = False
         self.capacity = 0
+        self._quota_answer = None
         self.route = tk.StringVar(win, _OFFLINE)
         self.status = tk.StringVar(
             win, "创建者先选择模型，加入者可先粘贴邀请。仅与信任的伙伴组队。"
@@ -441,6 +442,7 @@ class _PairedWindow:
         self._start("tail", invitation, "", None, None)
 
     def _start(self, side, address, helpers, model, cut):
+        self._set_output("")
         self.role = side
         self.status.set("正在寻找可达路径，优先直连…")
         self.network = _Activity(
@@ -515,6 +517,12 @@ class _PairedWindow:
         elif self.model:
             self.status.set("本地文件已校验。请设置层数并创建邀请，或粘贴邀请加入。")
 
+    def _set_output(self, value):
+        self.output.configure(state="normal")
+        self.output.delete("1.0", "end")
+        self.output.insert("end", value)
+        self.output.configure(state="disabled")
+
     def _handle(self, kind, value):
         if kind == "model":
             self.model, gpu = value
@@ -567,11 +575,10 @@ class _PairedWindow:
             self.busy = False
             self.status.set("当前任务结束，可以继续提问。")
         elif kind == "answer":
-            self.output.configure(state="normal")
-            self.output.delete("1.0", "end")
-            self.output.insert("end", value or "模型未返回文字。")
-            self.output.configure(state="disabled")
+            self._set_output(value or "模型未返回文字。")
             self.status.set("回答已返回。")
+        elif kind == "quota":
+            self._quota_answer = value
         elif kind == "rejected":
             action, message = value
             if action == "confirm":
@@ -593,12 +600,15 @@ class _PairedWindow:
             for var in (self.invite, self.code, self.fingerprint, self.peer_id, self.expected):
                 var.set("")
             self.prompt.delete("1.0", "end")
-            self.output.configure(state="normal")
-            self.output.delete("1.0", "end")
-            self.output.configure(state="disabled")
+            keep = not message and not self.stopping and self._quota_answer is not None
+            self._set_output((self._quota_answer or "模型未返回文字。") if keep else "")
+            self._quota_answer = None
             self.source.set(_source(self.model.digest) if self.model else "尚未选择模型")
             self.confirming = self.sharing = self.busy = self.ready = False
-            self.status.set("本次连接或助连已结束，重新连接需要新邀请。")
+            self.status.set(
+                "已达到提问次数上限，显卡已释放。最后一条回答保留至下次连接或关闭窗口。"
+                if keep else "本次连接或助连已结束，重新连接需要新邀请。"
+            )
         if message:
             self.status.set(message)
         if not self.network and not self.inspection:

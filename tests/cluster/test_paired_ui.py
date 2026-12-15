@@ -100,6 +100,38 @@ def test_controls_fit_minimum_size(tk_root, windows):
         assert control.winfo_width() >= control.winfo_reqwidth()
 
 
+def test_quota_releases_workers_but_keeps_last_answer(tk_root, windows, model, workers, monkeypatch):
+    from mycellm.cluster import paired
+
+    monkeypatch.setattr(paired, "MAX_JOBS", 1)
+    a, b = windows(), windows()
+    for view in (a, b):
+        view.lan.set(True)
+        view.select(model.path)
+        wait(tk_root, lambda: enabled(view.host_btn), view)
+    a.bind_ip.set("127.0.0.1")
+    a.host_btn.invoke()
+    wait(tk_root, lambda: a.invite.get().startswith("CC-P1."), a)
+    b.invite.set(a.invite.get())
+    b.join_btn.invoke()
+    wait(tk_root, lambda: enabled(a.confirm_btn) and enabled(b.confirm_btn), a, b)
+    for view in (a, b):
+        view.code.set(view.fingerprint.get()[-20:])
+        view.confirm_btn.invoke()
+    wait(tk_root, lambda: enabled(a.share_btn) and enabled(b.share_btn), a, b)
+    for view in (a, b):
+        view.share_btn.invoke()
+    wait(tk_root, lambda: enabled(a.ask_btn) and enabled(b.ask_btn), a, b)
+    b.prompt.insert("1.0", "计算 17 加 25")
+    b.ask_btn.invoke()
+    wait(tk_root, lambda: not enabled(a.stop_btn) and not enabled(b.stop_btn), a, b)
+    assert not b.fingerprint.get() and not b.invite.get()
+    assert not enabled(b.ask_btn) and not b.prompt.get("1.0", "end").strip()
+    assert all(worker.closed.is_set() for worker in workers.values())
+    assert b.output.get("1.0", "end").strip() == "42"
+    assert not a.output.get("1.0", "end").strip()
+
+
 def test_closed_loopback_and_explicit_consent(tk_root, windows, model, workers, tmp_path):
     a, b = windows(), windows()
     a.bind_ip.set("127.0.0.1")
