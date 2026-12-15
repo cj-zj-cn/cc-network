@@ -272,13 +272,22 @@ class Directory:
             d: replace(self.measured.get(d, Metrics()), rtt_ms=(rtt or 0) + (roster[device] or 0))
             for d, rtt in roster.items()
         }
-        handle = self.pool.select(key, region=region(p["region"]), metrics=metrics, tokens=tokens)
-        if not handle:
+        selected = self.pool.select_with_reason(
+            key, region=region(p["region"]), metrics=metrics, tokens=tokens
+        )
+        if not selected:
             return {"error": "暂无空闲的完整路径"}
+        handle, reason, seconds = selected
         job = str(handle.lease)
         order = self.orders[job] = Order(device, handle, nonce, token_hex(16), monotonic())
         self.tasks.spawn(self._generate(job, order, prompt, tokens))
-        return dict(order=order.number, path=asdict(handle), estimate=asdict(metrics[handle.host]))
+        return dict(
+            order=order.number,
+            path=asdict(handle),
+            estimate=asdict(metrics[handle.host]),
+            reason=reason,
+            seconds=seconds,
+        )
 
     async def _generate(self, job, order, prompt, tokens):
         if self.orders.get(job) is not order:

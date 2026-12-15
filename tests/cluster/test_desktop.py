@@ -86,14 +86,35 @@ def test_frozen_check(tmp_path, monkeypatch):
     assert not profile.exists()
 
 
+@pytest.fixture(scope="module")
+def tk_root():
+    # Keep a single Tcl interpreter for this process, as the real desktop does.
+    import tkinter as tk
+
+    root = tk.Tk()
+    root.withdraw()
+    yield root
+    root.destroy()
+
+
+@pytest.fixture
+def hidden_window(tk_root):
+    import tkinter as tk
+
+    window = tk.Toplevel(tk_root)
+    window.withdraw()
+    yield window
+    if window.winfo_exists():
+        window.destroy()
+
+
 @windows
-def test_private_lifecycle(tmp_path, monkeypatch):
+def test_private_lifecycle(tmp_path, monkeypatch, hidden_window):
     import tkinter as tk
 
     monkeypatch.setenv("CC_PROFILE_DIR", str(tmp_path / "groups"))
     monkeypatch.setenv("CC_RUNTIME_DIR", str(tmp_path / "missing-runtime"))
-    root = tk.Tk()
-    root.withdraw()
+    root = hidden_window
     app = desktop.Lobby(root)
 
     def wait(condition):
@@ -114,8 +135,17 @@ def test_private_lifecycle(tmp_path, monkeypatch):
         assert app.share["state"] == "disabled"
         root.update_idletasks()
         assert app.online.winfo_reqheight() <= app.sidebar.winfo_height()
+        key = Key("a" * 64, "Q4", 2048, 2)
+        app._table([Entry(key, "demo", 1024, 512, 256, 0, (1,), (1, 0), 1, 1, (), (), (), 0, 0)])
+        app.show_details()
+        app.show_details()
+        details = [w for w in root.winfo_children() if isinstance(w, tk.Toplevel)]
+        assert len(details) == 2
+        for win in details:
+            win.withdraw()
         app.disconnect()
         wait(lambda: not app.connected and not app.busy)
+        assert not any(w.winfo_exists() for w in details)
         assert len(app.profiles) == 1
         app.resume()
         wait(lambda: app.connected and not app.busy)
@@ -124,8 +154,8 @@ def test_private_lifecycle(tmp_path, monkeypatch):
         assert not app.profiles
     finally:
         app.close()
-        wait(lambda: not app.thread.is_alive())
-        root.update()
+        wait(lambda: not root.winfo_exists())
+        assert not app.thread.is_alive()
 
 
 def test_bundle_rejects_unverified_runtime(tmp_path):
@@ -155,3 +185,129 @@ async def test_location_can_clear_active_pledge(tmp_path):
     await desktop.locate(session, "不使用位置")
     assert session.region is None
     assert session.key is None
+
+
+@windows
+def test_disconnect_while_confirming_exit_keeps_both_profiles(tmp_path, monkeypatch, hidden_window):
+
+    monkeypatch.setenv("CC_PROFILE_DIR", str(tmp_path))
+    monkeypatch.setenv("CC_RUNTIME_DIR", str(tmp_path / "no-runtime"))
+    root = hidden_window
+    app = desktop.Lobby(root)
+
+    def settle():
+        until = time.monotonic() + 10
+        while app.busy:
+            assert time.monotonic() < until, app.status.get()
+            root.update()
+            time.sleep(0.01)
+
+    try:
+        for _ in range(2):
+            app.create("127.0.0.1")
+            settle()
+            assert app.connected
+            app.disconnect()
+            settle()
+        first, second = list(app.profiles)
+        app.groups.current(1)
+        app.resume()
+        settle()
+        assert app.session.profile == second
+        name = app.groups.get()
+        confirmations = []
+
+        def lost(title, message, **kwargs):
+            confirmations.append(message)
+            app.disconnect(lost=True)
+            settle()
+            return True
+
+        monkeypatch.setattr(desktop.messagebox, "askyesno", lost)
+        app.forget()
+        settle()
+        assert (first / "membership.json").exists() and (second / "membership.json").exists()
+        assert name in confirmations[0]
+
+        def changed_selection(*args, **kwargs):
+            app.groups.current(1)
+            return True
+
+        app.groups.current(0)
+        monkeypatch.setattr(desktop.messagebox, "askyesno", changed_selection)
+        app.forget()
+        settle()
+        assert len(app.profiles) == 2
+        monkeypatch.setattr(desktop.messagebox, "askyesno", lambda *args, **kwargs: True)
+        app.forget()
+        settle()
+        assert list(app.profiles) == [first]
+    finally:
+        app.close()
+        root.wait_window()
+        assert not app.thread.is_alive()
+
+
+def test_share_memory_estimate_uses_chosen_limit(tmp_path):
+    from mycellm.cluster.engine import Model
+
+    host = Model(
+        tmp_path / "test",
+        "a" * 64,
+        "demo",
+        "Q4",
+        2048,
+        6 << 30,
+        (1 << 30, 2 << 30, 1 << 30, 2 << 30),
+        512 << 20,
+    )
+    # Use the same maximum per-layer cost as Model.capacity.
+    host_estimate = desktop.share_estimate(host, 1)
+    assert (
+        "2.5 GiB" in host_estimate and "仅计本机" in host_estimate and "还缺 3 层" in host_estimate
+    )
+    key = Key("a" * 64, "Q4", 2048, 4)
+    peer = Entry(
+        key, "demo", 6 << 30, 512 << 20, 2 << 30, 3, (2, 3), (1, 1, 0, 0), 1, 1, (), (), (), 0, 0
+    )
+    estimate = desktop.share_estimate(peer, 2)
+    assert "4.5 GiB" in estimate and "还缺 0 层" in estimate
+
+
+def test_request_route_description():
+    data = dict(
+        order="0123456789",
+        path=dict(devices=["host", "worker"], counts=[2, 3]),
+        estimate=dict(rtt_ms=25),
+        seconds=4.125,
+        reason="speed",
+    )
+    text = desktop.selection_text(data)
+    assert "预计耗时最短" in text and "4.12 秒" in text and "25 ms" in text
+    assert "worker 3–5" in text
+
+
+@windows
+def test_share_dialog_validates_before_confirmation(monkeypatch, hidden_window):
+
+    key = Key("a" * 64, "Q4", 2048, 4)
+    peer = Entry(
+        key, "demo", 6 << 30, 512 << 20, 2 << 30, 3, (2, 3), (1, 1, 0, 0), 1, 1, (), (), (), 0, 0
+    )
+    root = hidden_window
+    # Keep the real dialog withdrawn and drive the Enter handler without a modal wait.
+    monkeypatch.setattr(desktop.simpledialog, "_place_window", lambda *args: None)
+    for method in ("wait_visibility", "grab_set", "wait_window"):
+        monkeypatch.setattr(desktop.ShareDialog, method, lambda *args: None)
+    dialog = desktop.ShareDialog(root, peer, 3)
+    root.update_idletasks()
+    assert dialog.winfo_reqheight() < 640
+    assert "6.5 GiB" in dialog.preview.get()
+    for invalid in ("", "-2", "0", "4", "2.5", "x"):
+        dialog.limit.set(invalid)
+        dialog.ok()
+        assert dialog.result is None and dialog.confirm["state"] == "disabled"
+    dialog.limit.set("2")
+    assert "4.5 GiB" in dialog.preview.get()
+    dialog.ok()
+    assert dialog.result == 2

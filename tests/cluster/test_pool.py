@@ -169,10 +169,11 @@ def test_route_and_metrics():
     for p in pool.plan(MODEL).paths:
         assert p.devices[1] == p.host + "G"
         activate(pool, p)
-    first = pool.select(MODEL, region=HK)
-    assert first.host == "near"
-    second = pool.select(MODEL, region=HK)
-    assert second.host == "far"
+    first, reason, seconds = pool.select_with_reason(MODEL, region=HK)
+    assert first.host == "near" and reason == "proximity"
+    assert seconds == 12.8
+    second, reason, _ = pool.select_with_reason(MODEL, region=HK)
+    assert second.host == "far" and reason == "only"
     assert pool.select(MODEL) is None
     pool.finish(first)
     pool.finish(second)
@@ -182,12 +183,13 @@ def test_route_and_metrics():
         {"near": Metrics(rtt_ms=2000)},
         {"near": Metrics(ttft_s=10)},
     ):
-        chosen = pool.select(MODEL, region=HK, metrics=metrics)
-        assert chosen.host == "far"
+        chosen, reason, _ = pool.select_with_reason(MODEL, region=HK, metrics=metrics)
+        assert chosen.host == "far" and reason == "speed"
         pool.finish(chosen)
     hosts = []
     for _ in range(4):
-        chosen = pool.select(MODEL, region=None)
+        chosen, reason, _ = pool.select_with_reason(MODEL, region=None)
+        assert reason == "rotation"
         hosts.append(chosen.host)
         pool.finish(chosen)
     assert hosts == ["near", "far"] * 2

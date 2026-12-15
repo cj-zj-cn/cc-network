@@ -319,6 +319,18 @@ class Pool:
         tokens: int = 128,
     ) -> Path | None:
         """Claim one idle path. Pass the returned request handle to finish."""
+        selected = self.select_with_reason(key, region=region, metrics=metrics, tokens=tokens)
+        return selected[0] if selected else None
+
+    def select_with_reason(
+        self,
+        key: Key,
+        *,
+        region: Region = None,
+        metrics: Mapping[str, Metrics] | None = None,
+        tokens: int = 128,
+    ) -> tuple[Path, str, float] | None:
+        """Claim an idle path and explain the deciding step using the same snapshot."""
         with self._lock:
             options = []
             for d, path in self._leased.items():
@@ -331,21 +343,29 @@ class Pool:
                     continue
                 host = self._offers[key, d]
                 estimate = (metrics or {}).get(d, host.metrics).seconds(tokens)
-                options.append((estimate, _distance(region, host.region), path))
+                options.append((estimate, int(_distance(region, host.region) / 200), path))
             if not options:
                 return None
             # Expand beyond local candidates if queues or measured service
             # make them materially slower. Rotate comparable paths in a region.
             fastest = min(t for t, _, _ in options)
             near = [x for x in options if x[0] <= fastest + 0.25]
-            _, _, path = min(
-                near, key=lambda x: (int(x[1] / 200), self._last_request.get(x[2].lease, 0))
-            )
+            band = min(b for _, b, _ in near)
+            peers = [x for x in near if x[1] == band]
+            seconds, _, path = min(peers, key=lambda x: self._last_request.get(x[2].lease, 0))
+            if len(options) == 1:
+                reason = "only"
+            elif len(near) == 1:
+                reason = "speed"
+            elif len(peers) == 1:
+                reason = "proximity" if self._offers[key, path.host].region else "unlocated"
+            else:
+                reason = "rotation"
             self._serial += 1
             self._last_request[path.lease] = self._serial
             handle = replace(path)
             self._busy[path.lease] = handle
-            return handle
+            return handle, reason, seconds
 
     def finish(self, handle: Path) -> bool:
         with self._lock:

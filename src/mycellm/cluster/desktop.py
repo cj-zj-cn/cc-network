@@ -12,6 +12,7 @@ from tkinter import filedialog, messagebox, simpledialog, ttk
 from tkinter.scrolledtext import ScrolledText
 
 from . import desktop_settings as settings
+from .engine import Model
 from .session import Answer, Entry, Route, Session
 
 INK, TEAL, PALE, PAPER, MUTED = "#152c36", "#006c60", "#dfeceb", "#f2f6f7", "#47646d"
@@ -59,6 +60,24 @@ def route_text(route: Route):
     return "   →   ".join(parts)
 
 
+def selection_text(data):
+    path, estimate = data["path"], data["estimate"]
+    route = Route(None, path["devices"], path["counts"])
+    reasons = {
+        "only": "仅此组空闲",
+        "speed": "预计耗时最短",
+        "proximity": "耗时相近，优先就近",
+        "unlocated": "耗时相近，位置未知按默认区域选取",
+        "rotation": "耗时与区域优先级相近，轮换选组",
+    }
+    reason = reasons.get(data.get("reason"), "已选择空闲组")
+    eta = f"预计 {data['seconds']:.2f} 秒    ·    " if "seconds" in data else ""
+    return (
+        f"订单 {data['order'][:8]}    ·    {reason}\n"
+        f"{eta}往返约 {estimate['rtt_ms']:.0f} ms    ·    {route_text(route)}\n\n"
+    )
+
+
 def answer_status(answer: Answer):
     if not answer.complete:
         return INCOMPLETE
@@ -70,6 +89,17 @@ def answer_status(answer: Answer):
 
 def size(value):
     return f"{value / (1 << 30):.1f} GiB"
+
+
+def share_estimate(item: Entry | Model, limit: int):
+    if isinstance(item, Model):
+        layer_bytes = max(item.layer_bytes)
+        gap = f"仅计本机，还缺 {item.layers - limit} 层"
+    else:
+        layer_bytes = item.layer_bytes
+        gap = f"加入后预计还缺 {max(0, len(item.missing) - limit)} 层"
+    memory = item.overhead_bytes + limit * layer_bytes
+    return f"本机预计显存 {size(memory)}    ·    {gap}"
 
 
 def panel(parent, color="white", **options):
@@ -124,7 +154,77 @@ def pair(parent, left, right, top=6):
     return result
 
 
-class Choice(simpledialog.Dialog):
+class Dialog(simpledialog.Dialog):
+    action = "确定"
+
+    def buttonbox(self):
+        bar = panel(self, self["bg"])
+        bar.pack(pady=10)
+        self.confirm = button(bar, self.action, self.ok, True)
+        self.confirm.pack(side="left", padx=5)
+        button(bar, "取消", self.cancel).pack(side="left", padx=5)
+        self.bind("<Return>", self.ok)
+        self.bind("<Escape>", self.cancel)
+
+
+class ShareDialog(Dialog):
+    action = "确认共享"
+
+    def __init__(self, parent, item, capacity):
+        self.item, self.capacity = item, capacity
+        super().__init__(parent, "发起组队" if isinstance(item, Model) else "贡献算力")
+
+    def body(self, parent):
+        key = self.item if isinstance(self.item, Model) else self.item.key
+        content = panel(parent, padx=16, pady=14)
+        content.pack()
+        label(content, self.item.name, INK, 16, True, wraplength=445).pack(fill="x")
+        label(
+            content,
+            f"{key.quantization}   ·   上下文 {key.context}   ·   "
+            f"{size(self.item.size_bytes)}   ·   共 {key.layers} 层",
+            MUTED,
+        ).pack(fill="x")
+        row = panel(content)
+        row.pack(fill="x", pady=(16, 8))
+        label(row, f"本机最多承担的层数（1–{self.capacity}）").pack(side="left")
+        self.limit = tk.StringVar(self, str(self.capacity))
+        spin = ttk.Spinbox(row, from_=1, to=self.capacity, width=7, textvariable=self.limit)
+        spin.pack(side="right")
+        self.preview = tk.StringVar(self, share_estimate(self.item, self.capacity))
+        label(content, self.preview, TEAL, 14, True).pack(fill="x")
+        label(content, "按最大单层和固定开销估算。实际显存和带宽占用可能更高。", MUTED, 13).pack(
+            fill="x", pady=(4, 12)
+        )
+        label(content, RISK.replace("。成员", "。\n成员"), "#865323", 13, wraplength=450).pack(
+            fill="x"
+        )
+        self.limit.trace_add("write", self.update_preview)
+        spin.selection_range(0, "end")
+        return spin
+
+    def chosen_limit(self):
+        value = self.limit.get()
+        if len(value) <= 3 and value.isdecimal() and 1 <= int(value) <= self.capacity:
+            return int(value)
+
+    def update_preview(self, *_):
+        limit = self.chosen_limit()
+        enable(self.confirm, limit is not None)
+        self.preview.set(
+            share_estimate(self.item, limit)
+            if limit
+            else f"请输入 1 到 {self.capacity} 之间的整数。"
+        )
+
+    def validate(self):
+        return self.chosen_limit() is not None
+
+    def apply(self):
+        self.result = self.chosen_limit()
+
+
+class Choice(Dialog):
     def __init__(self, parent, title, hint, choices, editable=False):
         self.hint, self.choices, self.editable = hint, choices, editable
         super().__init__(parent, title)
@@ -137,14 +237,6 @@ class Choice(simpledialog.Dialog):
         self.box.current(0)
         self.box.pack(padx=12, pady=8)
         return self.box
-
-    def buttonbox(self):
-        bar = panel(self, self["bg"])
-        bar.pack(pady=10)
-        button(bar, "确定", self.ok, True).pack(side="left", padx=5)
-        button(bar, "取消", self.cancel).pack(side="left", padx=5)
-        self.bind("<Return>", self.ok)
-        self.bind("<Escape>", self.cancel)
 
     def apply(self):
         self.result = self.box.get().strip()
@@ -219,6 +311,7 @@ class Lobby:
         self.session = self.thread = self.chat = self.key = self.route = self.gpu = None
         self.connected = self.busy = self.closing = self.polling = False
         self.entries = {}
+        self.detail_windows = set()
         self.stopping = None
         root.title("CC Network · 模型大厅")
         root.geometry("1050x664")
@@ -414,6 +507,8 @@ class Lobby:
         )
 
     def _offline(self):
+        for win in tuple(self.detail_windows):
+            win.destroy()
         self.capacity = 0
         self.connected = self.polling = False
         self.session = self.key = self.route = self.gpu = self.chat = None
@@ -559,12 +654,7 @@ class Lobby:
             elif kind == "text":
                 self.write(data["text"])
             elif kind == "selected":
-                path, estimate = data["path"], data["estimate"]
-                route = Route(None, path["devices"], path["counts"])
-                self.write(
-                    f"订单 {data['order'][:8]}    ·    预计用时相近时优先就近、轮换"
-                    f"    ·    往返约 {estimate['rtt_ms']:.0f} ms\n{route_text(route)}\n\n"
-                )
+                self.write(selection_text(data))
             elif kind == "error":
                 self.status.set(data["message"])
             elif kind == "disconnected" and self.connected:
@@ -692,8 +782,8 @@ class Lobby:
             self._open("join", code)
 
     def resume(self):
-        if self.profiles:
-            self._open("resume", profile=list(self.profiles)[self.groups.current()])
+        if target := self.selected_profile():
+            self._open("resume", profile=target)
 
     def disconnect(self, *, forget=False, lost=False):
         if not self.session or self.closing:
@@ -713,18 +803,34 @@ class Lobby:
             lambda: self._offline_message("停止失败，请关闭窗口并检查成员记录。"),
         )
 
+    def selected_profile(self):
+        index = self.groups.current()
+        if 0 <= index < len(self.profiles):
+            return list(self.profiles)[index]
+
     def forget(self):
-        if self.busy or not self.profiles:
+        owner, target = self.session, self.selected_profile()
+        if self.busy or self.closing or not target or (owner and owner.profile != target):
             return
-        if messagebox.askyesno(
+        if not messagebox.askyesno(
             "退出小组",
-            "删除本机的重连凭据？创建者退出后小组将无法恢复。"
-            "\n离线退出仅删除本机凭据，请联系创建者撤销成员资格。",
+            f"退出 {self.profiles[target]} 并删除本机重连凭据？\n"
+            "创建者退出后小组将无法恢复。离线退出仅删除本机凭据，请联系创建者撤销成员资格。",
             parent=self.root,
         ):
-            if not self.session:
-                self._select_group(list(self.profiles)[self.groups.current()])
-            self.disconnect(forget=True)
+            return
+        # Tk processes disconnects and selection changes during modal confirmation.
+        if (
+            self.busy
+            or self.closing
+            or self.session is not owner
+            or self.selected_profile() != target
+            or (owner and not owner.connected)
+        ):
+            return
+        if owner is None:
+            self._select_group(target)
+        self.disconnect(forget=True)
 
     def close(self):
         if self.closing:
@@ -863,44 +969,34 @@ class Lobby:
         )
 
     def _publish(self, result):
-        model, capacity = result
-        self._confirm(model, capacity, model)
+        self._confirm(*result)
 
     def contribute(self):
         entry = self.selected()
         if entry:
             self._confirm(entry, entry.capacity)
 
-    def _confirm(self, item, capacity, model=None):
-        key = model or item.key
-        title = "发起组队" if model else "贡献算力"
-        gap = key.layers if model else len(item.missing)
-        details = (
-            f"{item.name}\n{key.quantization}   ·   上下文 {key.context}   ·   "
-            f"{size(item.size_bytes)}   ·   共 {key.layers} 层\n"
-            f"本机预计承担 {capacity} 层，组内约还缺 {max(0, gap - capacity)} 层。\n"
-            "显存估算并非硬限制，参与时可能占用大量显存和带宽。\n\n" + RISK
-        )
-        self.status.set("已检查模型，请确认共享。")
+    def _confirm(self, item, capacity):
         if not capacity:
+            self.status.set("暂无可用容量，仍可浏览和提问。")
+            key = item if isinstance(item, Model) else item.key
             messagebox.showinfo(
-                title, details + "\n\n请检查运行库、显卡或剩余显存。", parent=self.root
+                "暂无可用容量",
+                f"{item.name}\n{key.quantization}   ·   上下文 {key.context}   ·   "
+                f"{size(item.size_bytes)}   ·   共 {key.layers} 层\n请检查运行库、显卡或剩余显存。",
+                parent=self.root,
             )
-            self.status.set("暂无可用容量。仍可浏览和提问。")
             return
+        self.status.set("已检查模型，请确认共享。")
         owner = self.session
-        limit = simpledialog.askinteger(
-            title,
-            details + "\n\n输入允许分配的最大层数，确定即开始共享。",
-            parent=self.root,
-            initialvalue=capacity,
-            minvalue=1,
-            maxvalue=capacity,
-        )
-        if not limit or self.session is not owner:
+        limit = ShareDialog(self.root, item, capacity).result
+        if not limit or self.session is not owner or not owner.connected:
             self.status.set("已取消共享。")
             return
-        job = owner.publish(model, limit) if model else owner.contribute(key, limit)
+        if isinstance(item, Model):
+            job = owner.publish(item, limit)
+        else:
+            job = owner.contribute(item.key, limit)
         self._action(
             job,
             lambda _: self._notice("已登记，等待凑齐、加载和验证。"),
@@ -934,6 +1030,11 @@ class Lobby:
         if not e:
             return
         win = tk.Toplevel(self.root)
+        self.detail_windows.add(win)
+        win.bind(
+            "<Destroy>",
+            lambda event: self.detail_windows.discard(win) if event.widget is win else None,
+        )
         win.title("各组快照  ·  层数从 1 开始")
         text = ScrolledText(
             win, width=76, height=18, padx=18, pady=18, bd=0, font=(FONT, -14), wrap="word"

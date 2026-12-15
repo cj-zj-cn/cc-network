@@ -413,3 +413,18 @@ async def test_stop_during_login(group, monkeypatch, action):
     finally:
         release.set()
         await asyncio.gather(task, return_exceptions=True)
+
+
+async def test_selected_event_includes_request_estimate_and_reason(group, model):
+    a, _, c, _, guest = group
+    key = await a.publish(model)
+    await c.contribute(key)
+    await wait_for(guest, lambda m: m.ready)
+    selected = []
+    guest.emit = lambda event, data: selected.append(data) if event == "selected" else None
+    Compute.finish.set()
+    answer = await guest.chat(key, "stop", max_tokens=32)
+    assert answer.complete
+    (event,) = selected
+    assert event["reason"] == "only"
+    assert event["seconds"] == pytest.approx(3.2 + event["estimate"]["rtt_ms"] / 1000)
