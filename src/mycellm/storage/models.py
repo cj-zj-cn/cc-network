@@ -1,3 +1,4 @@
+# Modified for CC Network — Persist each signed tracker settlement in one transaction.
 """SQLAlchemy ORM models for mycellm persistent storage."""
 
 from __future__ import annotations
@@ -52,6 +53,17 @@ class NetworkAccount(Base):
     total_spent: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
     created_at: Mapped[float] = mapped_column(Float, nullable=False)
     updated_at: Mapped[float] = mapped_column(Float, nullable=False)
+
+
+class NetworkSettlement(Base):
+    """One committed transfer per network and signed order, including after restart."""
+
+    __tablename__ = "network_settlements"
+
+    network_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    request_id: Mapped[str] = mapped_column(String(128), primary_key=True)
+    tx_id: Mapped[str] = mapped_column(String(32), nullable=False, unique=True)
+    digest: Mapped[str] = mapped_column(String(64), nullable=False)
 
 
 class Transaction(Base):

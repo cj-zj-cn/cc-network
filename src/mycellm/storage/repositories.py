@@ -1,3 +1,4 @@
+# Modified for CC Network — Persist each signed tracker settlement in one transaction.
 """Repository classes — data access via SQLAlchemy async sessions."""
 
 from __future__ import annotations
@@ -12,6 +13,7 @@ from mycellm.storage.models import (
     Account,
     GrowthSnapshot,
     NetworkAccount,
+    NetworkSettlement,
     NodeRegistryEntry,
     Receipt,
     Transaction,
@@ -247,6 +249,60 @@ class NetworkLedgerRepository:
     key). Exposes the same async surface the tracker settlement expects, with
     every method network_id-aware. Receipts reuse the existing Receipt table.
     """
+
+    async def settle_verified(
+        self, *, consumer: str, seeder: str, network_id: str, request_id: str, digest: str,
+        model: str, tokens: int, cost: float, initial_balance: float,
+        consumer_signature: str, seeder_signature: str,
+    ) -> dict:
+        """Claim the order, transfer and save both signatures in a single DB commit."""
+        from sqlalchemy.dialects.postgresql import insert as pg_insert
+        from sqlalchemy.dialects.sqlite import insert as sqlite_insert
+
+        now = time.time()
+        tx_id = uuid.uuid4().hex
+        async with get_session() as session:
+            insert = sqlite_insert if session.get_bind().dialect.name == "sqlite" else pg_insert
+            # Write first to serialize SQLite writers. PostgreSQL waits on this
+            # unique key for identical orders and locks accounts in stable order.
+            claim = insert(NetworkSettlement).values(
+                network_id=network_id, request_id=request_id, tx_id=tx_id, digest=digest,
+            ).on_conflict_do_nothing(index_elements=["network_id", "request_id"])
+            if not (await session.execute(claim)).rowcount:
+                prior = await session.get(NetworkSettlement, (network_id, request_id))
+                return {"ok": False, "reason": "replay" if prior.digest == digest else "conflict"}
+
+            accounts = {}
+            for peer in sorted((consumer, seeder)):
+                await session.execute(insert(NetworkAccount).values(
+                    network_id=network_id, peer_id=peer, balance=initial_balance,
+                    total_earned=0.0, total_spent=0.0, created_at=now, updated_at=now,
+                ).on_conflict_do_nothing(index_elements=["peer_id", "network_id"]))
+                accounts[peer] = await session.get(
+                    NetworkAccount, (peer, network_id), with_for_update=True,
+                )
+            buyer, seller = accounts[consumer], accounts[seeder]
+            if buyer.balance < cost:
+                # Closing an uncommitted session rolls back the order claim.
+                return {"ok": False, "reason": "insufficient_consumer_balance"}
+            buyer.balance -= cost
+            buyer.total_spent += cost
+            seller.balance += cost
+            seller.total_earned += cost
+            buyer.updated_at = seller.updated_at = now
+            session.add_all([
+                Transaction(id=uuid.uuid4().hex, peer_id=consumer, counterparty_id=seeder,
+                            amount=cost, direction="debit", reason=f"consumed:{model}",
+                            receipt_signature=consumer_signature, timestamp=now),
+                Transaction(id=tx_id, peer_id=seeder, counterparty_id=consumer,
+                            amount=cost, direction="credit", reason=f"served:{model}",
+                            receipt_signature=seeder_signature, timestamp=now),
+                Receipt(tx_id=tx_id, consumer_id=consumer, seeder_id=seeder, model=model,
+                        tokens=tokens, cost=cost, signature=seeder_signature, timestamp=now),
+            ])
+            await session.commit()
+            return {"ok": True, "reason": "settled", "consumer_balance": buyer.balance,
+                    "seeder_balance": seller.balance}
 
     async def ensure_account(
         self, peer_id: str, initial_balance: float = 0.0, network_id: str = ""

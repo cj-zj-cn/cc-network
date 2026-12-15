@@ -1,3 +1,4 @@
+# Modified for CC Network — Persist each signed tracker settlement in one transaction.
 """Tracker-side settlement of co-signed receipts into a per-network ledger.
 
 A "tracker" is the node designated as the source of truth for a network's
@@ -14,7 +15,9 @@ hold the key for.
 
 from __future__ import annotations
 
+import hashlib
 import logging
+import math
 
 from mycellm.accounting.receipts import build_receipt_data, verify_cosigned_receipt
 from mycellm.identity.peer_id import peer_id_from_bytes
@@ -50,10 +53,14 @@ async def settle_cosigned_receipt(ledger, validator, r: dict) -> dict:
         cost = float(r.get("cost", 0.0))
         tokens = int(r.get("tokens", 0))
         ts = float(r.get("ts", 0.0))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return {"ok": False, "reason": "malformed"}
 
-    if not consumer or not seeder or cost < 0:
+    if (not consumer or not seeder or cost < 0 or not math.isfinite(cost)
+            or not math.isfinite(ts) or not 0 <= tokens < 2**31
+            or not isinstance(request_id, str) or not request_id.strip() or len(request_id) > 128
+            or not isinstance(network_id, str) or len(network_id) > 64
+            or not isinstance(model, str) or len(model) > 256):
         return {"ok": False, "reason": "malformed"}
     if seeder == consumer:
         return {"ok": False, "reason": "self_deal"}
@@ -62,7 +69,7 @@ async def settle_cosigned_receipt(ledger, validator, r: dict) -> dict:
     try:
         seeder_pub = bytes.fromhex(r.get("seeder_pubkey", ""))
         consumer_pub = bytes.fromhex(r.get("consumer_pubkey", ""))
-    except ValueError:
+    except (TypeError, ValueError):
         return {"ok": False, "reason": "bad_pubkey_hex"}
     if peer_id_from_bytes(seeder_pub) != seeder:
         return {"ok": False, "reason": "seeder_pubkey_mismatch"}
@@ -86,33 +93,10 @@ async def settle_cosigned_receipt(ledger, validator, r: dict) -> dict:
     if not validator.check_credit_rate(seeder):
         return {"ok": False, "reason": "rate_limited"}
 
-    # 4. Seed both accounts on first sight, then verify the consumer can pay
-    #    BEFORE burning the request_id, so an unfunded consumer can retry after
-    #    topping up rather than being permanently replay-blocked.
-    await ledger.ensure_account(seeder, initial_balance=SEED_BALANCE, network_id=network_id)
-    await ledger.ensure_account(consumer, initial_balance=SEED_BALANCE, network_id=network_id)
-    if await ledger.balance(consumer, network_id) < cost:
-        return {"ok": False, "reason": "insufficient_consumer_balance"}
-
-    # 5. Idempotency: a request_id settles at most once.
-    if not validator.check_replay(request_id):
-        return {"ok": False, "reason": "replay"}
-
-    # 6. Settle: debit consumer, credit seeder (conserved 1:1).
-    await ledger.debit(
-        consumer, cost, reason=f"consumed:{model}", counterparty_id=seeder,
-        receipt_signature=r.get("consumer_signature", ""), network_id=network_id,
+    # Deduplication belongs to the same durable transaction as the balances.
+    return await ledger.settle_verified(
+        consumer=consumer, seeder=seeder, model=model, tokens=tokens, cost=cost,
+        request_id=request_id, network_id=network_id, digest=hashlib.sha256(data).hexdigest(),
+        initial_balance=SEED_BALANCE, consumer_signature=r["consumer_signature"],
+        seeder_signature=r["seeder_signature"],
     )
-    tx = await ledger.credit(
-        seeder, cost, reason=f"served:{model}", counterparty_id=consumer,
-        receipt_signature=r.get("seeder_signature", ""), network_id=network_id,
-    )
-    await ledger.store_receipt(tx, consumer, seeder, model, tokens, cost,
-                               r.get("seeder_signature", ""))
-
-    return {
-        "ok": True,
-        "reason": "settled",
-        "seeder_balance": await ledger.balance(seeder, network_id),
-        "consumer_balance": await ledger.balance(consumer, network_id),
-    }
