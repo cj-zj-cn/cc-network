@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import time
 import uuid
+from collections.abc import Callable
 
 from sqlalchemy import desc, func, or_, select
 
@@ -247,13 +248,14 @@ class NetworkLedgerRepository:
     """Per-network credit ledger for a tracker node — the source of truth for
     a network's balances. Backed by NetworkAccount (composite peer_id+network_id
     key). Exposes the same async surface the tracker settlement expects, with
-    every method network_id-aware. Receipts reuse the existing Receipt table.
+    every method network_id-aware. NetworkSettlement retains the signed
+    order digest and post-transfer balances even after later transfers.
     """
 
     async def settle_verified(
         self, *, consumer: str, seeder: str, network_id: str, request_id: str, digest: str,
         model: str, tokens: int, cost: float, initial_balance: float,
-        consumer_signature: str, seeder_signature: str,
+        consumer_signature: str, seeder_signature: str, check_rate: Callable[[str], bool],
     ) -> dict:
         """Claim the order, transfer and save both signatures in a single DB commit."""
         from sqlalchemy.dialects.postgresql import insert as pg_insert
@@ -268,9 +270,15 @@ class NetworkLedgerRepository:
             claim = insert(NetworkSettlement).values(
                 network_id=network_id, request_id=request_id, tx_id=tx_id, digest=digest,
             ).on_conflict_do_nothing(index_elements=["network_id", "request_id"])
-            if not (await session.execute(claim)).rowcount:
-                prior = await session.get(NetworkSettlement, (network_id, request_id))
-                return {"ok": False, "reason": "replay" if prior.digest == digest else "conflict"}
+            inserted = (await session.execute(claim)).rowcount
+            order = await session.get(NetworkSettlement, (network_id, request_id))
+            if not inserted:
+                if order.digest != digest:
+                    return {"ok": False, "reason": "conflict"}
+                return {"ok": True, "reason": "replay", "consumer_balance": order.consumer_balance,
+                        "seeder_balance": order.seeder_balance}
+            if not check_rate(seeder):
+                return {"ok": False, "reason": "rate_limited"}
 
             accounts = {}
             for peer in sorted((consumer, seeder)):
@@ -289,6 +297,7 @@ class NetworkLedgerRepository:
             buyer.total_spent += cost
             seller.balance += cost
             seller.total_earned += cost
+            order.consumer_balance, order.seeder_balance = buyer.balance, seller.balance
             buyer.updated_at = seller.updated_at = now
             session.add_all([
                 Transaction(id=uuid.uuid4().hex, peer_id=consumer, counterparty_id=seeder,

@@ -14,6 +14,7 @@ import httpx
 
 from mycellm.accounting.cc_ledger import CCLedger, SUPPLY, UNIT, Quote
 from mycellm.inference.base import InferenceRequest
+from mycellm.inference.local_models import is_cloud_model
 from mycellm.inference.openai_compat import OpenAICompatibleBackend
 
 OLLAMA = "http://127.0.0.1:11434"
@@ -31,8 +32,7 @@ async def discover() -> list[str]:
     return sorted({
         row["name"] for row in items if isinstance(row, dict)
         and isinstance(row.get("name"), str) and row["name"].strip()
-        and not row.get("remote_host") and not row.get("remote_model")
-        and not row["name"].lower().endswith((":cloud", "-cloud"))
+        and not is_cloud_model(row["name"], row)
     })
 
 

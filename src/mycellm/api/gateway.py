@@ -1,3 +1,4 @@
+# Modified for CC Network — count a successful retry only on first settlement.
 """Public API gateway — rate-limited, restricted inference for anonymous users.
 
 Provides POST /v1/public/chat/completions as a safe, metadata-stripped
@@ -320,7 +321,7 @@ async def submit_receipts(request: Request):
             continue
         validator = getattr(node, "tracker_validator", None) or node.receipt_validator
         res = await settle_cosigned_receipt(tracker_ledger, validator, r)
-        if res.get("ok"):
+        if res.get("ok") and res["reason"] == "settled":
             settled += 1
         results.append({"request_id": r.get("request_id", ""), **res})
     return {"received": len(receipts), "settled": settled, "results": results}

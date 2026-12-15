@@ -1755,22 +1755,23 @@ class MycellmNode:
 
         await self._start_transport()
 
-        # Start NAT discovery (non-blocking background)
-        try:
-            from mycellm.nat.discovery import NATDiscovery
-            self.nat_discovery = NATDiscovery()
-            await self.nat_discovery.start(local_port=self.quic_port)
-            nat_info = self.nat_discovery.info
-            logger.info(f"{styled_tag('NAT')} Discovery started ({nat_info.nat_type.value})")
-            self.activity.record(
-                EventType.NAT_DISCOVERED,
-                nat_type=nat_info.nat_type.value,
-                public_ip=nat_info.external_ip,
-                hole_punch="yes" if nat_info.nat_type.can_hole_punch else "no",
-            )
-        except Exception as e:
-            logger.debug(f"NAT discovery failed to start: {e}")
-            self.nat_discovery = None
+        self.nat_discovery = None
+        if self._settings.nat_discovery_enabled:
+            try:
+                from mycellm.nat.discovery import NATDiscovery
+                self.nat_discovery = NATDiscovery()
+                await self.nat_discovery.start(local_port=self.quic_port)
+                nat_info = self.nat_discovery.info
+                logger.info(f"{styled_tag('NAT')} Discovery started ({nat_info.nat_type.value})")
+                self.activity.record(
+                    EventType.NAT_DISCOVERED,
+                    nat_type=nat_info.nat_type.value,
+                    public_ip=nat_info.external_ip,
+                    hole_punch="yes" if nat_info.nat_type.can_hole_punch else "no",
+                )
+            except Exception as e:
+                logger.debug(f"NAT discovery failed to start: {e}")
+                self.nat_discovery = None
 
         if self.enable_dht:
             await self._start_dht()

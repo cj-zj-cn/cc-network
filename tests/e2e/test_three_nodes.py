@@ -1,3 +1,4 @@
+# Modified for CC Network — require clean console shutdown on Windows.
 """3-node E2E acceptance test.
 
 Tests:
@@ -6,6 +7,9 @@ Tests:
 3. Nodes can be queried for models
 4. Credit accounting initializes correctly
 """
+
+import json
+import sys
 
 import pytest
 import httpx
@@ -110,18 +114,22 @@ async def test_three_nodes_chat_without_model(three_nodes):
 
 
 async def test_three_nodes_shutdown(three_nodes):
-    """Nodes shut down cleanly on SIGTERM."""
+    """A console shutdown should persist the Windows peer cache before exiting."""
     harness = three_nodes
 
     for node in harness.nodes:
         harness.start_node(node)
 
     for node in harness.nodes:
-        await harness.wait_ready(node, timeout=15.0)
+        assert await harness.wait_ready(node, timeout=15.0)
 
     # Stop one node
     harness.stop_node(harness.nodes[1])
     assert not harness.nodes[1].is_running
+    if sys.platform == "win32":
+        stopped = harness.nodes[1]
+        assert stopped.process.returncode == 0
+        assert isinstance(json.loads((stopped.data_dir / "node_state.json").read_text()), dict)
 
     # Others should still be healthy
     async with httpx.AsyncClient() as client:

@@ -64,6 +64,8 @@ class NetworkSettlement(Base):
     request_id: Mapped[str] = mapped_column(String(128), primary_key=True)
     tx_id: Mapped[str] = mapped_column(String(32), nullable=False, unique=True)
     digest: Mapped[str] = mapped_column(String(64), nullable=False)
+    consumer_balance: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
+    seeder_balance: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
 
 
 class Transaction(Base):

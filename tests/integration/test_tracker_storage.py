@@ -48,7 +48,7 @@ async def test_restart_and_network_scope(parties):
     await init_database(db_path=path)
     validation = ReceiptValidator()
     result = await settle_cosigned_receipt(repo, validation, receipt)
-    assert result["reason"] == "replay"
+    assert result == {"ok": True, "reason": "replay", "consumer_balance": 99, "seeder_balance": 101}
     assert (await settle_cosigned_receipt(repo, validation, signed(cost=2.0)))["reason"] == "conflict"
     assert (await settle_cosigned_receipt(repo, validation, signed(network="other")))["ok"]
     assert await balance() == (99, 101)
@@ -77,8 +77,28 @@ async def test_concurrent_receipts_no_overdraft(parties):
         settle_cosigned_receipt(repo, ReceiptValidator(), r)
         for r in (receipt, receipt, signed("r2", 75.0))
     ])
-    assert sum(r["ok"] for r in results) == 1
+    assert sum(r["reason"] == "settled" for r in results) == 1
+    assert sum(r["reason"] == "insufficient_consumer_balance" for r in results) >= 1
     assert await balance() == (25, 175)
+
+
+async def test_duplicate_returns_original_result_without_consuming_rate_limit(parties):
+    from unittest.mock import AsyncMock, MagicMock
+    from mycellm.api.gateway import submit_receipts
+
+    _, signed, balance, _ = parties
+    first = signed()
+    request = MagicMock()
+    request.app.state.node.tracker_validator = ReceiptValidator(max_receipts_per_minute=2)
+    request.json = AsyncMock(return_value={"receipts": [
+        first, first, signed("r2"), first, signed("r3"),
+    ]})
+    response = await submit_receipts(request)
+    assert response["settled"] == 2
+    rows = response["results"]
+    assert [r["reason"] for r in rows] == ["settled", "replay", "settled", "replay", "rate_limited"]
+    assert rows[3] == rows[1] == dict(rows[0], reason="replay")
+    assert await balance() == (98, 102)
 
 
 async def test_no_empty_order_id(parties):

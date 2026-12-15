@@ -1,3 +1,4 @@
+# Modified for CC Network — allow isolated nodes to opt out of public STUN probes.
 """Mycellm configuration via Pydantic Settings with XDG path support."""
 
 from __future__ import annotations
@@ -82,6 +83,7 @@ class MycellmSettings(BaseSettings):
     dht_port: int = 8422
 
     # NAT traversal
+    nat_discovery_enabled: bool = True
     external_host: str = ""  # Explicit public IP override
 
     # QUIC tuning

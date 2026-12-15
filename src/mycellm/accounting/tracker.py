@@ -89,12 +89,9 @@ async def settle_cosigned_receipt(ledger, validator, r: dict) -> dict:
     ):
         return {"ok": False, "reason": "bad_signature"}
 
-    # 3. Anti credit-spam: rate-limit the earner.
-    if not validator.check_credit_rate(seeder):
-        return {"ok": False, "reason": "rate_limited"}
-
-    # Deduplication belongs to the same durable transaction as the balances.
+    # The ledger checks the rate only after winning the unique settlement claim.
     return await ledger.settle_verified(
+        check_rate=validator.check_credit_rate,
         consumer=consumer, seeder=seeder, model=model, tokens=tokens, cost=cost,
         request_id=request_id, network_id=network_id, digest=hashlib.sha256(data).hexdigest(),
         initial_balance=SEED_BALANCE, consumer_signature=r["consumer_signature"],

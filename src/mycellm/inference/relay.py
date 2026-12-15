@@ -25,10 +25,11 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from urllib.parse import urlsplit
 from dataclasses import dataclass, field
 
 import httpx
+
+from mycellm.inference.local_models import is_cloud_model, is_loopback
 
 logger = logging.getLogger("mycellm.relay")
 
@@ -237,7 +238,8 @@ class RelayManager:
             headers["Authorization"] = f"Bearer {relay.api_key}"
 
         try:
-            async with httpx.AsyncClient(timeout=10) as client:
+            loopback = is_loopback(relay.url)
+            async with httpx.AsyncClient(timeout=10, trust_env=not loopback) as client:
                 resp = await client.get(f"{relay.url}/v1/models", headers=headers)
                 if resp.status_code == 401:
                     relay.online = False
@@ -285,14 +287,14 @@ class RelayManager:
             # relay:relay:relay: prefix multiplication across the network.
             if model_id.startswith("relay:"):
                 continue
+            if loopback and is_cloud_model(model_id, model if isinstance(model, dict) else {}):
+                continue
 
             # Also skip fleet/peer models (owned_by != "local") if metadata available
             if isinstance(model, dict):
                 owned_by = model.get("owned_by", "local")
                 # Ollama reports its built-in model namespace as "library".
-                local_library = owned_by == "library" and urlsplit(relay.url).hostname in (
-                    "localhost", "127.0.0.1", "::1",
-                )
+                local_library = owned_by == "library" and loopback
                 if owned_by and owned_by != "local" and not local_library and not owned_by.startswith("system"):
                     continue
 

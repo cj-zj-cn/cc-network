@@ -25,6 +25,8 @@ from typing import AsyncIterator
 
 import httpx
 
+from mycellm.inference.local_models import is_loopback
+
 from mycellm.inference.base import (
     EmbeddingRequest,
     EmbeddingResult,
@@ -71,7 +73,7 @@ class OpenAICompatibleBackend(InferenceBackend):
 
         # Validate connectivity
         client = httpx.AsyncClient(
-            trust_env=kwargs.get("trust_env", True),
+            trust_env=not is_loopback(api_base) and kwargs.get("trust_env", True),
             base_url=api_base,
             headers=_build_headers(api_key),
             timeout=httpx.Timeout(timeout, connect=10.0),

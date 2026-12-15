@@ -92,7 +92,17 @@ class E2EHarness:
 
     def start_node(self, node: NodeInstance) -> None:
         """Start a node subprocess."""
-        env = os.environ.copy()
+        # Child interpreters load settings independently of pytest's conftest.
+        env = {k: v for k, v in os.environ.items() if not k.upper().startswith("MYCELLM_")}
+        root = Path(__file__).resolve().parents[2]
+        env["PYTHONPATH"] = os.pathsep.join(filter(None, (
+            str(root / "src"), str(root), env.get("PYTHONPATH"),
+        )))
+        env["XDG_CONFIG_HOME"] = str(node.data_dir / "config")
+        env["XDG_DATA_HOME"] = str(node.data_dir)
+        env["NO_PROXY"] = "localhost,127.0.0.1,::1"
+        env["MYCELLM_NAT_DISCOVERY_ENABLED"] = "false"
+        env["MYCELLM_QUIC_HOST"] = "127.0.0.1"
         env["MYCELLM_DATA_DIR"] = str(node.data_dir)
         env["MYCELLM_CONFIG_DIR"] = str(node.data_dir / "config")
         env["MYCELLM_API_PORT"] = str(node.api_port)
@@ -119,14 +129,18 @@ class E2EHarness:
         node.log_file = str(log_path)
         node.log_fh = log_fh
 
+        windows = sys.platform == "win32"
+        module = "tests.e2e.windows_node" if windows else "mycellm.cli.main"
         node.process = subprocess.Popen(
-            [sys.executable, "-m", "mycellm.cli.main", "serve",
+            [sys.executable, "-m", module, "serve",
              "--host", "127.0.0.1",
              "--port", str(node.api_port),
              "--quic-port", str(node.quic_port),
              "--dht-port", str(node.dht_port),
              "--no-dht"],
             env=env,
+            cwd=node.data_dir,
+            stdin=subprocess.PIPE if windows else None,
             stdout=log_fh,
             stderr=subprocess.STDOUT,
         )
@@ -134,7 +148,7 @@ class E2EHarness:
     async def wait_ready(self, node: NodeInstance, timeout: float = 30.0) -> bool:
         """Wait for a node's API to become healthy."""
         deadline = time.time() + timeout
-        async with httpx.AsyncClient() as client:
+        async with httpx.AsyncClient(trust_env=False) as client:
             while time.time() < deadline:
                 try:
                     resp = await client.get(
@@ -164,7 +178,11 @@ class E2EHarness:
     def stop_node(self, node: NodeInstance) -> None:
         """Stop a node subprocess."""
         if node.process and node.process.poll() is None:
-            node.process.send_signal(signal.SIGTERM)
+            if sys.platform == "win32":
+                # SIGTERM on Windows calls TerminateProcess and skips cleanup.
+                node.process.stdin.close()
+            else:
+                node.process.send_signal(signal.SIGTERM)
             try:
                 node.process.wait(timeout=5)
             except subprocess.TimeoutExpired:
