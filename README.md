@@ -1,122 +1,68 @@
 # CC Network · 两台 Windows 电脑一起运行大模型
 
-**[登录 GitHub 下载 Windows x64 便携包](https://github.com/cj-zj-cn/cc-network/actions/runs/49488925403/artifacts/16855425911)** · [两地组网](#两地如何连接) · [A 发起](#a-电脑如何发起) · [B 加入](#b-电脑如何加入) · [完整操作手册](WINDOWS.md)
+**[下载 Windows x64 便携包](https://github.com/cj-zj-cn/cc-network/actions/workflows/windows.yml?query=branch%3Acodex%2Fwindows-cc-v01)** · [准备 14B 模型](#准备-14b-模型) · [双人操作与排查](WINDOWS.md) · [实测记录](docs/windows-native-validation.md)
 
-CC Network 让两台电脑的显卡分别计算同一个模型的不同层。A 保存模型文件、创建小组，B 从模型大厅加入并贡献部分显存。两台都通过分层核验后，任一成员都可以在大厅提问。组队失败时客户端不会自动改用单机回答。
+点 **原生双机推理**，两台电脑就能分工计算同一个模型。A 算前几层，B 接着算到最后。**两边各自准备内容完全相同的 GGUF 文件**，推理时只交换中间结果、必要的问答和控制信息，不传模型权重。两个人都能提问，轮流使用。
 
-> **当前下载包仅限相互信任的设备和隔离私网。** 暂不支持两台电脑通过互联网直接组队。不要将小组端口或原始 RPC 暴露到公网。参与者可能接触问题、回答和模型权重，请勿输入敏感信息。使用前请阅读 [llama.cpp 的 RPC 风险说明](https://github.com/ggml-org/llama.cpp/blob/b13304/tools/rpc/README.md)。
+无需安装 VPN 或 Ollama。能直连时只需两台电脑。若两地网络都限制入站连接，还需一台双方都能访问、自愿提供助连的 CC 节点。客户端不内置公共中继，也不能保证所有网络都能连通。
 
-## 两台电脑各需要什么
+> **开发测试版**　已在一张显卡上用两个进程分层运行 3B。14B 的本机对照用到了 CPU，**两台 Windows 电脑跨互联网运行 14B 仍待实测**。仅邀请信任的人，伙伴可能接触输入、输出和中间数据。请勿输入敏感信息。
 
-| 准备项 | A 电脑 · 发起人 | B 电脑 · 贡献者 |
-| --- | --- | --- |
-| 客户端 | Windows x64，完整解压便携包 | 同一个版本，完整解压便携包 |
-| 显卡 | 支持 Vulkan，承担模型开头的层 | 支持 Vulkan，补齐剩余层 |
-| 模型 | 一份完整的本地模型文件 | **不用安装 Ollama，也不用另下完整模型** |
-| 连接 | 创建私有小组并保持在线 | 收到一次性邀请后加入，保持在线 |
+## 两边先准备好
 
-登录 GitHub 后下载。若上方链接已过期，打开 [Windows 构建列表](https://github.com/cj-zj-cn/cc-network/actions/workflows/windows.yml?query=branch%3Acodex%2Fwindows-cc-v01)，选最近一次有绿色对勾的构建，在 **Artifacts** 里点 **CC-Network-Windows-x64**。也可以由 A 把同一份原始 ZIP 私下传给 B。GitHub 的 **Code → Download ZIP** 只包含源码。
+1. 登录 GitHub，打开上方构建列表，在 `codex/windows-cc-v01` 分支选择最新成功的原生版构建，点 **Artifacts → CC-Network-Windows-x64**。也可由一人私下转发相同的原始 ZIP。**Code → Download ZIP** 只有源码。
+2. 两边在 Windows x64 上各自解压到新文件夹，保留 `CC-Network.exe` 同级的 `runtime` 和 `split`。程序未签名。双击 EXE，点窗口顶部的 **原生双机推理**。找不到这个按钮或 `split\cc-split.exe` 时，请检查是否下载了旧版。
+3. 两边各需一张支持 Vulkan 的独立显卡和一份本地单文件 GGUF。先从 Qwen2.5 Instruct 文本模型开始。已有相同文件可直接选择，缺少模型请按下方步骤[下载并合并](#准备-14b-模型)。
 
-两边都先解压到普通文件夹，保留 `CC-Network.exe` 旁边的 `runtime` 文件夹，然后双击 `CC-Network.exe`。便携包已带推理引擎，无需安装 Python。程序尚未做代码签名，首次打开不会自动联网组队、定位或共享显卡。
+## 两台电脑怎么连
 
-<details>
-<summary>如何核对上方下载包？</summary>
+| 网络情况 | 创建邀请前的设置 |
+| --- | --- |
+| 同一可信局域网 | 两边勾选 **允许局域网 / 本机**。A 选择自己的局域网 IP，助连码留空。 |
+| 异地，B 可以直接访问 A | A 选本机已有、B 能通过 UDP 访问的公网地址，助连码留空。若仅 B 可达，可交换角色。 |
+| 异地，双方都在路由器后且无法直连 | 向[自愿助连的第三台电脑](WINDOWS.md#如何提供助连)索取助连码。使用公网 IPv4 助连时，A 填 `0.0.0.0` 和助连码。两边勾选 **允许加密中继**，打洞失败时才会走中继。 |
 
-上方直链对应 [Windows 构建 49488925403](https://github.com/cj-zj-cn/cc-network/actions/runs/49488925403)，源代码版本为 [4352826](https://github.com/cj-zj-cn/cc-network/commit/4352826793733e507b2979512c10a190c284da78)。在 ZIP 所在文件夹打开 PowerShell，执行以下命令。
+**A 创建。** 点 **选择 GGUF**，设置 **A 承担前几层**。点 **A 创建一次性邀请 → 复制**，把邀请私发给 B。每份邀请限用一次，10 分钟有效。
 
-```powershell
-Get-FileHash .\CC-Network-Windows-x64.zip -Algorithm SHA256
-```
+**B 加入。** 将邀请粘贴到 **复制** 按钮左侧的框，点 **B 粘贴邀请后加入**。两人查看顶部连接方式，再通过可信通话核对 **20 位配对指纹**。双方各自输入对方读出的指纹，点 **确认伙伴**。不一致就停止。
 
-仅该次 GitHub 构建的 ZIP 对应 `eedd80f80a154db8405ef6f569421e43a78dba65f86585b24af3bfde7cb14ada`。其他版本请核对各自构建日志中的摘要。
+**双方授权。** B 点 **选择 GGUF** 选自己的文件。两人核对 **本机 SHA-256** 与 **约定 SHA-256** 完全一致，检查层段与空闲显存，各自点 **确认共享显卡**。待 **双端试算通过** 后，任一方可输入问题，点 **提问**。结束时点 **停止并断开**。断线后要重新邀请，不会自动换成单机回答。
 
-</details>
+![A 在原生双机推理中离线选好 14B 文件，预览 A 算第 1–18 层、B 算第 19–48 层](docs/screenshots/windows-native-14b.png)
 
-## 两地如何连接
+上图只展示 A 的离线估算。`127.0.0.1` 仅供本机自测。图中的 48 层按 18 + 30 分配，A 预计需约 4.6 GiB 空闲显存，B 约 6.62 GiB。请预留余量，以两端实际试算为准。
 
-**当前版本**要求两台电脑已经能在同一个可信隔离私网内互相访问。A 创建小组时填写自己在该网络的 IPv4 地址，支持 `10.x.x.x`、`172.16.x.x` 至 `172.31.x.x` 和 `192.168.x.x`。`127.0.0.1` 只能本机自测。若两台电脑只有互联网连接，先不要组队，切勿映射路由器端口或关闭防火墙。
+## 准备 14B 模型
 
-**为什么不能公开 RPC 端口？** 小组端口负责邀请、大厅和授权连接。聊天服务和 GPU 计算服务只监听本机。底层 [GPU RPC](https://github.com/ggml-org/llama.cpp/blob/b13304/ggml/src/ggml-rpc/ggml-rpc.cpp) 允许分配显存、读写计算数据和提交计算图。把它直接暴露给陌生人，可能导致资源被占满、数据泄露或进程崩溃。现版授权后的连接仍能传递这些底层操作。
+**A 和 B 各做一次。** 在各自的 `CC-Network.exe` 旁新建 `Models` 文件夹，下载 [Qwen 官方 ModelScope 仓库](https://modelscope.cn/models/Qwen/Qwen2.5-14B-Instruct-GGUF/files) 的 Qwen2.5-14B-Instruct Q4_K_M 三个分片，放进 `Models` 并保留原名。分片和合并文件会同时占用磁盘，建议每台先留出 20 GB。
 
-**[原生互连设计稿](docs/superpowers/specs/2026-12-15-native-p2p-design.md)尚未实装。** 目标是客户端优先直连，必要时由自愿的 CC 节点协助加密中继。双方各自准备相同 GGUF、核对完整 SHA-256，只允许对方请求执行已授权的层段。两机仍要传递中间计算结果。当前下载包尚不能利用 B 的本地文件跳过权重传输。
-
-### 先看上传速度
-
-B 首次加载可能要通过私网接收数 GB 权重。以本文的 18＋30 层为例，后 30 层仅分层权重就约 4.92 GB。若有效传输速度为 100 Mbps，仅这部分就约需 394 秒，已超过当前[引擎启动时限](src/mycellm/cluster/runtime.py)的 300 秒。实际还要计算文件校验、其他张量传输和试推理时间。
-
-异地测试可优先让上行更快、能承担更多层的一方保存模型并发起。若链路太慢，先在有线隔离局域网验收。能加入大厅只说明入组成功，无法保证模型能按时加载。
-
-## A 电脑如何发起
-
-1. 准备 [Qwen2.5 14B Instruct](https://ollama.com/library/qwen2.5:14b)。已有完整的单文件 GGUF v3 可直接进入第 2 步。使用 [Ollama for Windows](https://ollama.com/download/windows) 时，在 PowerShell 执行下方命令，等待下载校验成功。两种方式任选其一。
-
-   ```powershell
-   ollama pull qwen2.5:14b
-   ```
-
-2. 打开 CC Network，点 **创建私有小组**，把默认的 `127.0.0.1` 换成上面选好的 A 电脑私网 IPv4。
-3. 点 **选 Ollama** → **qwen2.5:14b**，或点 **选 GGUF** 打开本地文件。模型越大，读取和校验所需时间越长。无需提前在 Ollama 中运行该模型。
-4. 查看预计显存、允许分配的层数和还缺多少层，点 **确认共享**。先看看大厅中模型是否出现。只有 A 时显示 **就绪 0** 属于正常现象。
-5. 等 B 准备好再点 **复制邀请**，通过私密渠道发给 B。每份邀请限用一次，10 分钟失效。过期后重新复制，切勿把邀请贴到 GitHub 或公开截图中。
-
-![A 选择 Qwen2.5 14B 后，确认共享 18 层，预计使用 4.6 GiB 显存，还缺 30 层](docs/screenshots/windows-14b-share.png)
-
-<details>
-<summary>不用 Ollama，如何下载并合并 Qwen 官方的三个 GGUF 分片？</summary>
-
-在 [Qwen 官方 ModelScope 文件列表](https://modelscope.cn/models/Qwen/Qwen2.5-14B-Instruct-GGUF/files)中找到名称以 `qwen2.5-14b-instruct-q4_k_m-` 开头的三份文件。只在 A 上下载，保留原名。合并时分片和输出会同时存在，建议先留出 20 GB 磁盘空间。
-
-下列链接指向官方仓库的三个分片。仓库内容可能更新，以下校验值对应此次实测版本。两台电脑可独立核对来源。
-
-| 分片 | 字节数 | SHA-256 |
+| 分片下载 | 字节数 | 本次实测版本的 SHA-256 |
 | --- | ---: | --- |
 | [1 / 3](https://modelscope.cn/models/Qwen/Qwen2.5-14B-Instruct-GGUF/resolve/master/qwen2.5-14b-instruct-q4_k_m-00001-of-00003.gguf) | 3,991,999,872 | `a09ea5e7b1eafb1b30b241726c3cc3c905c96f14ad41e246ffa5f44e53904f68` |
 | [2 / 3](https://modelscope.cn/models/Qwen/Qwen2.5-14B-Instruct-GGUF/resolve/master/qwen2.5-14b-instruct-q4_k_m-00002-of-00003.gguf) | 3,989,373,504 | `21b9457d079680d284e90ef69607c4b2d8ef64a09d4729cb7b5e1357bdba41ae` |
 | [3 / 3](https://modelscope.cn/models/Qwen/Qwen2.5-14B-Instruct-GGUF/resolve/master/qwen2.5-14b-instruct-q4_k_m-00003-of-00003.gguf) | 1,006,737,120 | `c8d37006760a387a35216e070e6664d7da927f10be8eb870fef2e3d4833d9976` |
 
-在 `CC-Network.exe` 旁新建 `Models` 文件夹，把三份分片都放进去。在 **EXE 所在文件夹** 打开 PowerShell，运行下面的命令。[合并工具](https://github.com/ggml-org/llama.cpp/blob/b13304/tools/gguf-split/README.md)会从第一份文件的名字找到其余两份。
+在 **EXE 所在文件夹** 打开 PowerShell，先逐一核对三份摘要。仓库内容可能更新，若不符请先检查来源和版本。
 
-先用 `Get-FileHash .\Models\qwen2.5-14b-instruct-q4_k_m-*-of-00003.gguf -Algorithm SHA256` 查看分片摘要。和表格逐一核对后再合并。
+```powershell
+Get-FileHash .\Models\qwen2.5-14b-instruct-q4_k_m-*-of-00003.gguf -Algorithm SHA256
+```
+
+全部一致后，使用随包附带的 [b13304 合并工具](https://github.com/ggml-org/llama.cpp/blob/b13304/tools/gguf-split/README.md)。指定第一片即可，工具会自动读取后两片。
 
 ```powershell
 .\runtime\llama-gguf-split.exe --merge .\Models\qwen2.5-14b-instruct-q4_k_m-00001-of-00003.gguf .\Models\Qwen2.5-14B-Instruct-Q4_K_M.gguf
+if ($LASTEXITCODE) { throw 'GGUF merge failed' }
 Get-FileHash .\Models\Qwen2.5-14B-Instruct-Q4_K_M.gguf -Algorithm SHA256
 ```
 
-本次用 b13304 合并的测试文件为 8,988,110,272 字节，SHA-256 为 `f80eeedb22b52cfaca9e33551d07322e32ebb8a3fc4176c56c047034e6d9cd1a`。这只标识该份文件。其他来源的同名模型即使量化相同，摘要也可能不同。
+两边都选合并后的 `Qwen2.5-14B-Instruct-Q4_K_M.gguf`，不能单选分片。参考文件为 **8,988,110,272 字节**，SHA-256 为 `f80eeedb22b52cfaca9e33551d07322e32ebb8a3fc4176c56c047034e6d9cd1a`。同名、同量化的其他文件也可能有不同摘要。
 
-合并成功后点 **选 GGUF**，选择 `Models\Qwen2.5-14B-Instruct-Q4_K_M.gguf`。单独的 `00001-of-00003` 不能直接运行。此方式下，模型在大厅可能显示为 `qwen2.5-14b-instruct`。
+## 其他入口与源码
 
-</details>
+主窗口的 **创建私有小组** 属于旧版私网大厅，邀请与原生模式互不通用。旧版涉及权重传输和[底层 RPC](https://github.com/ggml-org/llama.cpp/blob/b13304/tools/rpc/README.md)，仅限可信隔离私网。请勿公开 RPC 端口、关闭防火墙或设置路由器端口转发。原生模式不提供 CC 结算或收益。
 
-## B 电脑如何加入
-
-1. 确认已与 A [连入同一个隔离私网](#两地如何连接)。打开 `CC-Network.exe`，点 **使用邀请加入**，粘贴 A 发来的 CC Network 邀请。无需另建小组。
-2. 在大厅找到 A 发布的 **Qwen2.5 14B**，核对量化为 Q4_K_M、总层数为 48。点 **检测显卡**，查看本机空闲显存与预计可承担层数。客户端使用第一张 Vulkan 显卡，每台电脑同一时间仅承诺一份算力。
-3. 选中模型，点 **为所选模型贡献算力**。确认愿意承担的层数，检查预计显存和剩余缺口，然后点 **确认共享**。若上限低于缺口，可先关闭占显存的程序再检测，或邀请更多可信电脑。
-4. 保持客户端打开。**调配中** 表示正在加载和核验。出现 **就绪 1、空闲 1** 后，选择该模型，输入问题并点 **发送**。结束时点 **停止共享**，正在使用这台电脑的回答会中断。
-
-下图是在同一台电脑上用第二个临时身份演示的加入界面。示例中即使再提供 19 层，仍缺 11 层。双机使用时请填 A 的隔离私网地址，不要照抄图中的回环地址。
-
-![B 加入小组后看到 48 层的 Qwen 模型，左侧可选择为该模型贡献算力](docs/screenshots/windows-14b-join.png)
-
-## 怎样确认确实用了两张显卡
-
-这次选用的 Q4_K_M 文件约 9.0 GB（约 8.37 GiB），共 48 层。用 6 GiB 和 8 GiB 两张卡时，文件大小超过任一单卡的专用显存。模型还要预留缓存和运行开销，实际分配以检测结果为准。
-
-| 观察位置 | 示例和判断方法 |
-| --- | --- |
-| A 单独登记 | A 估算能承担 18 层，大厅显示还缺 30 层，不能接单。 |
-| B 加入 | 以本例的量化和 2,048 个 token 的上下文估算，B 需预留约 6.62 GiB **空闲**显存来补 30 层。建议检测时有约 7 GiB 空闲。 |
-| 查看各组 | 在两台电脑核对不同设备编号和层段。示例为 A 第 1–18 层、B 第 19–48 层，合计 48 层，连续且无重复。已就绪后“下组缺层”指下一组。 |
-| 实际问答 | 在大厅发送“只回答数字，23 加 19 等于几？”。预期得到 42。核对这次回答的两段路径、两台电脑的专用显存变化和试算记录。仅凭答案正确无法验证分层。 |
-| 中断与恢复 | 再要求生成一篇长文，输出途中让 B 点 **停止共享**。确认本次标为不完整、不新增试算，唯一一组失效。B 重新贡献并就绪后，手动重试。 |
-
-同一模型可以有多组设备。新成员优先补缺层，同一份算力不会重复分配。位置可选，客户端根据可用性、预计耗时和粗略区域选组。贡献与可用性仅作试算，无真实 CC 收付。
-
-**验证进度**　已在一台 RTX 3050 6 GB 电脑上验证 14B 的文件合并、模型识别、显存估算、发布、邀请入组与缺层拒单。此前还用单卡多进程完成了 3B 分层推理和 100 个模拟节点的调度测试。两台物理机运行 14B 和跨互联网性能仍待实测。
-
-若邀请失败，先核对两边是否在同一私网、邀请是否有效。需要防火墙放行时，只允许可信 B 在专用私网访问 A 界面显示的小组 TCP 端口。不要关闭防火墙或单独运行 RPC 服务。[更多排查与源码运行方法](WINDOWS.md) · [CC Inference 项目](https://github.com/cj-zj-cn/cc-inference)
+[Windows 构建与验证](WINDOWS.md#源码构建与自检) · [分层引擎源码](https://github.com/cj-zj-cn/llama.cpp/tree/363983d1eeab3d134434caf6c4e99fdd4eae8b8f/examples/cc-split) · [llama.cpp MIT 许可](llama-b13304-LICENSE.txt) · [CC Inference 项目](https://github.com/cj-zj-cn/cc-inference)
 
 ---
 
