@@ -1,8 +1,15 @@
-<p align="center">
-  <img src="https://raw.githubusercontent.com/mycellm/mycellm/main/docs/assets/mycellm-red-logo.svg" width="80" alt="mycellm">
-</p>
+# CC Network · Windows 本机体验
 
-<h1 align="center">mycellm_</h1>
+**[Windows 中文使用说明](WINDOWS.md)** · [CC Inference 主项目](https://github.com/cj-zj-cn/cc-inference)
+
+便携版解压后双击 `CC-Network.exe`。源码用户可双击 `Start-CC.cmd`。桌面版可以用本机 Ollama 进行中文问答，也能离线验证 CC 预留、退款和防重复结算。桌面版不加入公共网络，不会发行或扣除真实 CC。
+
+本分支基于 [mycellm v0.8.0](https://github.com/mycellm/mycellm/tree/2465f52c86e91b9237ce9fb3a27b8691e82ceab6)，增加原生 Windows 兼容、中文桌面入口和独立 CC 测试账本，修复跟踪节点的交易原子性和去重问题。保留 [Apache 2.0](LICENSE) 与 [NOTICE](NOTICE)。
+
+<details>
+<summary>原项目说明（其中的安装脚本、公众服务和加入网络命令属于上游项目）</summary>
+
+## Upstream mycellm documentation
 
 <p align="center">
   <strong>Pool GPUs worldwide. Earn credits. No cloud required.</strong><br>
@@ -326,3 +333,5 @@ See [TRADEMARK.md](TRADEMARK.md) for usage guidelines.
 <p align="center">
   <sub>mycellm_ — /my·SELL·em/ — mycelium + LLM</sub>
 </p>
+
+</details>

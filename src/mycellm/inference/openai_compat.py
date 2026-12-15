@@ -1,3 +1,4 @@
+# Modified for CC Network — allow the local client to ignore system proxies.
 """OpenAI-compatible API backend for remote inference providers.
 
 Supports any provider with an OpenAI-compatible chat completions API:
@@ -70,6 +71,7 @@ class OpenAICompatibleBackend(InferenceBackend):
 
         # Validate connectivity
         client = httpx.AsyncClient(
+            trust_env=kwargs.get("trust_env", True),
             base_url=api_base,
             headers=_build_headers(api_key),
             timeout=httpx.Timeout(timeout, connect=10.0),
@@ -83,6 +85,9 @@ class OpenAICompatibleBackend(InferenceBackend):
         except httpx.ConnectError as e:
             await client.aclose()
             raise ValueError(f"Cannot reach {api_base}: {e}") from e
+        except httpx.HTTPError:
+            await client.aclose()
+            raise
 
         self._models[model_name] = _RemoteModel(
             name=model_name,
