@@ -14,10 +14,10 @@ if not exist ".venv\Scripts\python.exe" (
 )
 set "PYTHONPATH=%CD%\src"
 ".venv\Scripts\python.exe" -c "import sys, tkinter; assert sys.version_info >= (3,11)" || goto :failed
-".venv\Scripts\python.exe" -c "import httpx, cryptography; assert int(cryptography.__version__.split('.')[0]) >= 43" 2>nul || (
+".venv\Scripts\python.exe" -c "import httpx, cryptography, aioquic; assert int(cryptography.__version__.split('.')[0]) >= 43 and int(aioquic.__version__.split('.')[0]) >= 1" 2>nul || (
   choice /M "Install desktop dependencies from PyPI"
   if errorlevel 2 exit /b 1
-  ".venv\Scripts\python.exe" -m pip install "httpx>=0.27,<1" "cryptography>=43" || goto :failed
+  ".venv\Scripts\python.exe" -m pip install "httpx>=0.27,<1" "cryptography>=43" "aioquic>=1.0" || goto :failed
 )
 ".venv\Scripts\python.exe" -m mycellm.cc_windows
 if errorlevel 1 goto :failed

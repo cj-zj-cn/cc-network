@@ -11,6 +11,12 @@ from mycellm.cluster import runtime, split_runtime
 build = runpy.run_path(str(Path(__file__).resolve().parents[2] / "scripts/build_windows.py"))
 
 
+def test_source_launcher_checks_and_installs_quic():
+    launcher = (Path(__file__).resolve().parents[2] / "Start-CC.cmd").read_text()
+    assert any("import " in line and "aioquic" in line for line in launcher.splitlines())
+    assert any("pip install" in line and "aioquic" in line for line in launcher.splitlines())
+
+
 @pytest.fixture
 def bundle(tmp_path, monkeypatch):
     dist = tmp_path / "dist"
