@@ -94,6 +94,10 @@ class _Jobs:
         self._jobs = {}
         self._cancelled = set()
 
+    def has_job(self, job: str) -> bool:
+        """Check the local grant before committing verified lease results."""
+        return job in self._jobs
+
     def _release(self, job):
         # An assignment handler may still be awaiting worker startup.
         self._cancelled.add(name(job))
