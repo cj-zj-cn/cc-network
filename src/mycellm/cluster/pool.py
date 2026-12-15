@@ -129,7 +129,7 @@ def _availability(key, offers):
     return tuple(diff[:-1])
 
 
-def _assemble(host, workers, availability, last_used):
+def _assemble(host, workers, availability, last_used, conserve):
     """Bounded beam over contiguous segments. Equivalent offers need one branch.
 
     Extend a segment as far as possible. Any covered prefix of the following
@@ -171,10 +171,10 @@ def _assemble(host, workers, availability, last_used):
                 stop = min(o.stop, start + o.capacity)
                 holes = gaps + tuple(range(pos, start))
                 penalty = rarity[o.stop] - rarity[stop] + rarity[start] - rarity[o.start]
-                # Equally eligible workers may have different capacities.
-                # Keep the larger one free if either can finish this path.
-                unused = min(o.capacity, o.stop - o.start) - (stop - start)
-                score = cost + penalty + (unused + rank / len(ranked)) / 1000
+                if conserve:
+                    unused = min(o.capacity, o.stop - o.start) - (stop - start)
+                    penalty += unused / 1000
+                score = cost + penalty + rank / (1000 * len(ranked))
                 new = Path(host.key, path.devices + (o.device,), path.counts + (stop - start,))
                 choices.append((stop, holes, score, new))
         if not choices:
@@ -189,6 +189,26 @@ def _assemble(host, workers, availability, last_used):
             if stop < total and len(states) < 16:
                 states.append((stop, holes, score, new))
     return best
+
+
+def _pack(key, hosts, workers, used, *, conserve):
+    paths = []
+    missing = tuple(range(key.layers))
+    while hosts:
+        supply = _availability(key, hosts + workers)
+        candidates = {}
+        for host in hosts:
+            shape = (min(host.capacity, host.stop), host.region)
+            if shape not in candidates:
+                candidates[shape] = _assemble(host, workers, supply, used, conserve)
+        missing, path = min(candidates.values(), key=lambda x: (len(x[0]), len(x[1].devices)))
+        if missing:
+            break
+        paths.append(path)
+        hosts = [o for o in hosts if o.device != path.host]
+        workers = [o for o in workers if o.device not in path.devices]
+        missing = tuple(range(key.layers))
+    return paths, missing
 
 
 class Pool:
@@ -232,23 +252,14 @@ class Pool:
             key=lambda o: (used.get(o.device, 0), o.metrics.seconds(1), o.device),
         )
         workers = [o for o in free if not o.host]
-        paths = []
         availability = _availability(key, free)
-        missing = tuple(range(key.layers))
-        while hosts:
-            supply = _availability(key, hosts + workers)
-            candidates = {}
-            for host in hosts:
-                shape = (min(host.capacity, host.stop), host.region)
-                if shape not in candidates:
-                    candidates[shape] = _assemble(host, workers, supply, used)
-            missing, path = min(candidates.values(), key=lambda x: (len(x[0]), len(x[1].devices)))
-            if missing:
-                break
-            paths.append(path)
-            hosts = [o for o in hosts if o.device != path.host]
-            workers = [o for o in workers if o.device not in path.devices]
-            missing = tuple(range(key.layers))
+        paths, missing = _pack(key, hosts, workers, used, conserve=False)
+        # A slower worker is worth choosing for its smaller capacity only
+        # when the alternative actually makes another complete path possible.
+        if 0 < len(paths) < len(hosts):
+            alternative, gaps = _pack(key, hosts, workers, used, conserve=True)
+            if len(alternative) > len(paths):
+                paths, missing = alternative, gaps
         return Plan(tuple(paths), missing, availability, loading, ready, busy)
 
     def reserve(self, path: Path) -> Path | None:

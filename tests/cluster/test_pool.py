@@ -277,6 +277,18 @@ def test_keep_large_flexible_gpu_for_second_host(start, large, small):
     assert len(pool.plan(MODEL).ready) == 2
 
 
+def test_single_host_uses_faster_large_worker_for_last_layer():
+    pool = Pool()
+    pool.offer(Offer("a", MODEL, 9, host=True, region=HK))
+    pool.offer(Offer("small", MODEL, 1, region=HK, metrics=Metrics(rtt_ms=10_000)))
+    pool.offer(Offer("large", MODEL, 9, region=HK, metrics=Metrics(rtt_ms=2)))
+    assert pool.plan(MODEL).paths[0].devices == ("a", "large")
+    # A waiting host with insufficient total capacity cannot justify a slower split.
+    pool.offer(Offer("b", MODEL, 1, host=True, stop=1))
+    pool.offer(Offer("large", MODEL, 8, region=HK, metrics=Metrics(rtt_ms=2)))
+    assert pool.plan(MODEL).paths[0].devices == ("a", "large")
+
+
 @pytest.mark.parametrize("slow_region", [None, (22.01, 114)])
 def test_measured_worker_preferred_over_closer_or_unlocated_slow_peer(slow_region):
     pool = Pool()
