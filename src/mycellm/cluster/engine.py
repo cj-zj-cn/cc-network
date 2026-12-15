@@ -128,15 +128,15 @@ class Engine(Native):
             or sum(counts) != model.layers
         ):
             raise ValueError("无效的回环端口或分层计划")
-        with read_lock(model.path):
-            identity = model.path.stat()
-            if await asyncio.to_thread(inspect_model, model.path) != model:
-                raise ValueError("GGUF 摘要或元数据已改变")
-            endpoints = [f"{HOST}:{port}" for port in peers]
-            gpus = await devices(self.root, *endpoints)
-            if not os.path.samestat(identity, model.path.stat()):
-                raise ValueError("GGUF 文件已改变")
-            return await self._load_locked(model, endpoints, counts, gpus)
+        self._resources.enter_context(read_lock(model.path))
+        identity = model.path.stat()
+        if await asyncio.to_thread(inspect_model, model.path) != model:
+            raise ValueError("GGUF 摘要或元数据已改变")
+        endpoints = [f"{HOST}:{port}" for port in peers]
+        gpus = await devices(self.root, *endpoints)
+        if not os.path.samestat(identity, model.path.stat()):
+            raise ValueError("GGUF 文件已改变")
+        return await self._load_locked(model, endpoints, counts, gpus)
 
     async def _load_locked(self, model, endpoints, counts, gpus):
         remote = {gpu.name: gpu for gpu in gpus if gpu.device.startswith("RPC")}

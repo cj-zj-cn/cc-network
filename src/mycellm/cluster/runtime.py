@@ -6,9 +6,11 @@ import asyncio
 import hashlib
 import os
 import re
+import shutil
 import socket
 import subprocess
-from contextlib import ExitStack, asynccontextmanager, contextmanager
+import tempfile
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, replace
 from pathlib import Path
 
@@ -63,18 +65,41 @@ def verify_runtime(root: Path) -> None:
         raise ValueError("运行库不匹配，请安装完整的 Windows Vulkan b13304")
 
 
-@asynccontextmanager
-async def _locked_runtime(root: Path):
-    with ExitStack() as locks:
-        paths = _binaries(root)
-        for path in paths:
-            if path.is_symlink():
-                raise ValueError("运行库不允许符号链接")
-            locks.enter_context(read_lock(path))
-        await asyncio.to_thread(verify_runtime, root)
-        if paths != _binaries(root):
-            raise ValueError("运行库已改变")
-        yield
+def _stage_runtime(root: Path, resources: ExitStack) -> Path:
+    """Run from a dedicated snapshot so later additions to root cannot become backends."""
+    stage = Path(resources.enter_context(tempfile.TemporaryDirectory(prefix="cc-vulkan-")))
+    paths = _binaries(root)
+    for path in paths:
+        if path.is_symlink():
+            raise ValueError("运行库不允许符号链接")
+        resources.enter_context(read_lock(path))
+        copy = stage / path.name
+        shutil.copyfile(path, copy)
+        resources.enter_context(read_lock(copy))
+
+    if os.name == "nt":
+        # Only this new private directory. Disallow adding files/subdirectories
+        # (WD/AD) without changing delete rights needed for final cleanup.
+        acl = Path(os.environ["SystemRoot"]) / "System32" / "icacls.exe"
+        subprocess.run(
+            [acl, stage, "/deny", "*S-1-1-0:(WD,AD)"],
+            capture_output=True,
+            check=True,
+            timeout=10,
+            creationflags=subprocess.CREATE_NO_WINDOW,
+        )
+    verify_runtime(stage)
+    return stage
+
+
+async def _prepare(root: Path, resources: ExitStack) -> Path:
+    # A cancelled to_thread keeps copying. Join it before closing any handles.
+    task = asyncio.create_task(asyncio.to_thread(_stage_runtime, root, resources))
+    try:
+        return await asyncio.shield(task)
+    except asyncio.CancelledError:
+        await asyncio.gather(task, return_exceptions=True)
+        raise
 
 
 async def spawn(root: Path, exe: str, *args: str) -> asyncio.subprocess.Process:
@@ -133,9 +158,10 @@ def _cap_free(gpu: GPU) -> GPU:
 
 
 async def devices(root: Path, *endpoints: str) -> list[GPU]:
-    async with _locked_runtime(root):
+    with ExitStack() as resources:
+        stage = await _prepare(root, resources)
         args = ["--rpc", ",".join(endpoints)] if endpoints else []
-        child = await spawn(root, "llama-server.exe", *args, "--list-devices")
+        child = await spawn(stage, "llama-server.exe", *args, "--list-devices")
         try:
             async with asyncio.timeout(30):
                 output, _ = await child.communicate()
@@ -171,21 +197,19 @@ class Native:
         self._process = None
         self._reader = None
         self._starting = None
+        self._resources = ExitStack()
 
     @property
     def alive(self) -> bool:
         return self._process is not None and self._process.returncode is None
 
     async def _launch(self, exe: str, *args: str) -> list[str]:
-        # A device probe may have taken seconds. Lock and reverify the actual launch.
-        async with _locked_runtime(self.root):
-            return await self._launch_locked(exe, *args)
-
-    async def _launch_locked(self, exe: str, *args: str) -> list[str]:
+        # Lifetime belongs to stop(), including cancellation before readiness.
+        stage = await _prepare(self.root, self._resources)
         with socket.socket() as sock:
             sock.bind((HOST, 0))
             self.port = sock.getsockname()[1]
-        child = await spawn(self.root, exe, "--host", HOST, "--port", str(self.port), *args)
+        child = await spawn(stage, exe, "--host", HOST, "--port", str(self.port), *args)
         self._process = child
         evidence = []
         ready = asyncio.Event()
@@ -247,6 +271,7 @@ class Native:
             await asyncio.gather(reader, return_exceptions=True)
         if self._process is process:
             self._process = self._reader = None
+            self._resources.close()
 
 
 class Worker(Native):

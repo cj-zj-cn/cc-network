@@ -296,3 +296,92 @@ async def test_worker_rechecks_runtime_after_probe(tmp_path, monkeypatch):
     monkeypatch.setattr(runtime, "spawn", unexpected_launch)
     with pytest.raises(ValueError, match="运行库"):
         await runtime.Worker(tmp_path).start()
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows staging semantics")
+async def test_private_runtime_ignores_late_dll_and_rejects_new_entries(tmp_path, monkeypatch):
+    from mycellm.cluster import runtime
+
+    binary = tmp_path / "llama-server.exe"
+    binary.write_bytes(b"binary")
+    monkeypatch.setattr(
+        runtime,
+        "_BINARIES",
+        hashlib.sha256(
+            binary.name.encode() + hashlib.sha256(binary.read_bytes()).digest()
+        ).hexdigest(),
+    )
+    stage = None
+
+    class Child:
+        returncode = 0
+
+        async def communicate(self):
+            return b"", b""
+
+        async def wait(self):
+            pass
+
+    async def fake_spawn(root, *args):
+        nonlocal stage
+        stage = root
+        extra = "ggml-late.dll"
+        (tmp_path / extra).write_bytes(b"late")
+        assert not (root / extra).exists()
+        with pytest.raises(PermissionError):
+            (root / extra).write_bytes(b"late")
+        with pytest.raises(PermissionError):
+            (root / binary.name).unlink()
+        return Child()
+
+    monkeypatch.setattr(runtime, "spawn", fake_spawn)
+    await runtime.devices(tmp_path)
+    assert stage and not stage.exists()
+    assert (tmp_path / "ggml-late.dll").is_file()
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows sharing semantics")
+async def test_cancel_startup_waits_for_child_before_releasing_files(tmp_path, monkeypatch):
+    import asyncio
+
+    from mycellm.cluster import runtime
+
+    binary = tmp_path / "ggml-rpc-server.exe"
+    binary.write_bytes(b"binary")
+    monkeypatch.setattr(
+        runtime,
+        "_BINARIES",
+        hashlib.sha256(
+            binary.name.encode() + hashlib.sha256(binary.read_bytes()).digest()
+        ).hexdigest(),
+    )
+    started = asyncio.Event()
+    stage = None
+
+    class Child:
+        returncode = None
+        stdout = asyncio.StreamReader()
+
+        def kill(self):
+            self.returncode = 1
+            self.stdout.feed_eof()
+
+        async def wait(self):
+            with pytest.raises(PermissionError):
+                (stage / binary.name).write_bytes(b"changed")
+
+    async def fake_spawn(root, *args):
+        nonlocal stage
+        stage = root
+        started.set()
+        return Child()
+
+    monkeypatch.setattr(runtime, "spawn", fake_spawn)
+    worker = runtime.Worker(tmp_path)
+    task = asyncio.create_task(worker._start(worker._launch, binary.name))
+    await asyncio.wait_for(started.wait(), 5)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert stage and not stage.exists()
+    assert not worker.alive
