@@ -1,3 +1,4 @@
+# Modified for CC Network — Windows compatibility and regression checks.
 """Menu bar monitor: state logic, icon selection, and launch-agent plumbing.
 
 The rumps UI layer (mycellm.menubar.app) is macOS-only and intentionally
@@ -365,9 +366,10 @@ class TestLaunchAgent:
         assert data["RunAtLoad"] is True
         assert data["ProgramArguments"][1:] == ["menubar", "--api", "http://localhost:8420"]
 
-        with mock.patch("subprocess.run") as run:
+        with mock.patch.object(launchagent, "_uid", return_value=501), mock.patch("subprocess.run") as run:
             assert launchagent.remove(tmp_path)
         run.assert_called_once()
+        assert run.call_args.args[0][2] == "gui/501/com.mycellm.menubar"
         assert not launchagent.is_installed(tmp_path)
 
     def test_remove_when_absent(self, tmp_path):

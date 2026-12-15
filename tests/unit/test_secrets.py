@@ -1,4 +1,7 @@
+# Modified for CC Network — Windows compatibility and regression checks.
 """Tests for the encrypted secrets store."""
+
+import os
 
 import pytest
 
@@ -67,6 +70,7 @@ def test_wrong_key_cannot_decrypt(tmp_path, account_key):
     assert store2.get("sensitive") == ""  # decryption fails silently
 
 
+@pytest.mark.skipif(os.name == "nt", reason="Windows uses ACLs, not POSIX mode bits")
 def test_file_permissions(store, tmp_path):
     store.set("key", "val")
     path = tmp_path / "secrets.json"

@@ -1,3 +1,4 @@
+# Modified for CC Network — Windows compatibility and regression checks.
 """Relay manager — auto-discovers and registers models from OpenAI-compatible endpoints.
 
 A relay is an external device or service running an OpenAI-compatible API
@@ -24,6 +25,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from urllib.parse import urlsplit
 from dataclasses import dataclass, field
 
 import httpx
@@ -287,7 +289,11 @@ class RelayManager:
             # Also skip fleet/peer models (owned_by != "local") if metadata available
             if isinstance(model, dict):
                 owned_by = model.get("owned_by", "local")
-                if owned_by and owned_by != "local" and not owned_by.startswith("system"):
+                # Ollama reports its built-in model namespace as "library".
+                local_library = owned_by == "library" and urlsplit(relay.url).hostname in (
+                    "localhost", "127.0.0.1", "::1",
+                )
+                if owned_by and owned_by != "local" and not local_library and not owned_by.startswith("system"):
                     continue
 
             relay_name = self._claim_name(relay, model_id)

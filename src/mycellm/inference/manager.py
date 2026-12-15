@@ -1,3 +1,4 @@
+# Modified for CC Network — Windows compatibility and regression checks.
 """Inference manager — handles model loading, concurrency, and routing to backends."""
 
 from __future__ import annotations
@@ -236,9 +237,9 @@ def _write_attempts(data_dir: Path, attempts: dict[str, int]) -> None:
         path = _attempts_path(data_dir)
         tmp = path.with_suffix(".tmp")
         tmp.write_text(json.dumps(attempts))
-        tmp.rename(path)
-    except Exception:
-        pass
+        tmp.replace(path)
+    except OSError as exc:
+        logger.warning("Could not persist model restore attempts: %s", exc)
 
 
 def _bump_attempt(data_dir: Path, name: str) -> int:
@@ -898,7 +899,7 @@ class InferenceManager:
         config_path = data_dir / "model_configs.json"
         tmp = config_path.with_suffix('.tmp')
         tmp.write_text(json.dumps(configs, indent=2))
-        tmp.rename(config_path)  # atomic on POSIX
+        tmp.replace(config_path)
         logger.debug(f"Saved {len(configs)} model configs to {config_path}")
 
     async def restore_models(self, data_dir: Path) -> int:

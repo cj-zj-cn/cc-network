@@ -1,3 +1,4 @@
+# Modified for CC Network — Windows compatibility and regression checks.
 """MycellmNode — daemon entrypoint composing all subsystems."""
 
 from __future__ import annotations
@@ -6,6 +7,7 @@ import asyncio
 import logging
 import signal
 import socket
+import sys
 import time
 from pathlib import Path
 
@@ -1636,7 +1638,7 @@ class MycellmNode:
         try:
             tmp = cache_path.with_suffix('.tmp')
             tmp.write_text(json.dumps(cache, indent=2))
-            tmp.rename(cache_path)  # atomic on POSIX
+            tmp.replace(cache_path)
         except Exception as e:
             logger.debug(f"Failed to save peer cache: {e}")
 
@@ -1695,10 +1697,12 @@ class MycellmNode:
         self._start_time = time.time()
         self._force_announce = asyncio.Event()
 
-        # Handle signals
-        loop = asyncio.get_event_loop()
-        for sig in (signal.SIGTERM, signal.SIGINT):
-            loop.add_signal_handler(sig, lambda: asyncio.ensure_future(self.shutdown()))
+        # Windows uses Uvicorn's console signal handling. Neither Windows
+        # event loop implements add_signal_handler.
+        if sys.platform != "win32":
+            loop = asyncio.get_running_loop()
+            for sig in (signal.SIGTERM, signal.SIGINT):
+                loop.add_signal_handler(sig, lambda: asyncio.ensure_future(self.shutdown()))
 
         # Arm the heartbeat watchdog (out-of-loop OS thread that os._exit()s on a
         # wedged loop or fd exhaustion, so launchd/systemd/docker restart us) and
@@ -1816,6 +1820,8 @@ class MycellmNode:
 
         # Start API server (blocks)
         await self._start_api()
+        if sys.platform == "win32" and self._running:
+            await self.shutdown()
 
     async def _announce_to_bootstrap(self) -> None:
         """Announce this node to bootstrap peers via HTTP API.

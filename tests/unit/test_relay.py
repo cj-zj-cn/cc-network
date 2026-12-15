@@ -1,3 +1,4 @@
+# Modified for CC Network — Windows compatibility and regression checks.
 """Tests for relay backend manager."""
 
 from __future__ import annotations
@@ -73,6 +74,20 @@ def _mock_models_response(models: list[dict]):
     resp.status_code = 200
     resp.json.return_value = {"data": models}
     return resp
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("host,registered", [
+    ("127.0.0.1", True), ("localhost", True), ("[::1]", True), ("remote.example", False)
+])
+async def test_ollama_library_only_on_loopback(relay_manager, mock_inference, host, registered):
+    models = [{"id": "qwen2.5:3b", "owned_by": "library"},
+              {"id": "peer", "owned_by": "fleet"}, {"id": "relay:loop", "owned_by": "library"}]
+    with patch("mycellm.inference.relay.httpx.AsyncClient") as factory:
+        client = factory.return_value.__aenter__.return_value
+        client.get = AsyncMock(return_value=_mock_models_response(models))
+        endpoint = await relay_manager.add(f"http://{host}:11434")
+    assert endpoint.registered == ({"relay:qwen2.5:3b": "qwen2.5:3b"} if registered else {})
 
 
 @pytest.mark.asyncio

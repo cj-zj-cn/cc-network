@@ -1,3 +1,4 @@
+# Modified for CC Network — Windows compatibility and regression checks.
 """E2E test harness — spawn N subprocess nodes, manage ports/data dirs, wait for readiness."""
 
 from __future__ import annotations
@@ -136,11 +137,14 @@ class E2EHarness:
         async with httpx.AsyncClient() as client:
             while time.time() < deadline:
                 try:
-                    resp = await client.get(f"{node.api_url}/health", timeout=2.0)
+                    resp = await client.get(
+                        f"{node.api_url}/health", timeout=min(2.0, max(0.01, deadline - time.time()))
+                    )
                     if resp.status_code == 200:
                         return True
-                except (httpx.ConnectError, httpx.ReadTimeout):
-                    pass
+                except (httpx.ConnectError, httpx.ReadTimeout, httpx.ConnectTimeout):
+                    if node.process is not None and not node.is_running:
+                        return False
                 await asyncio.sleep(0.5)
         return False
 
@@ -167,7 +171,7 @@ class E2EHarness:
                 node.process.kill()
                 node.process.wait()
 
-    def kill_node(self, node: NodeInstance, sig: int = signal.SIGKILL) -> None:
+    def kill_node(self, node: NodeInstance, sig: int | None = None) -> None:
         """Hard-kill a node, simulating a crash / OOM-kill / watchdog os._exit.
 
         Unlike ``stop_node`` (graceful SIGTERM, clean exit 0), this gives the
@@ -177,7 +181,10 @@ class E2EHarness:
         crash. Used to drive the recovery path.
         """
         if node.process and node.process.poll() is None:
-            node.process.send_signal(sig)
+            if sig is None:
+                node.process.kill()  # SIGKILL on Unix, TerminateProcess on Windows.
+            else:
+                node.process.send_signal(sig)
             try:
                 node.process.wait(timeout=5)
             except subprocess.TimeoutExpired:
