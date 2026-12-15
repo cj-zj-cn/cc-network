@@ -65,7 +65,7 @@ def verify_runtime(root: Path) -> None:
         raise ValueError("运行库不匹配，请安装完整的 Windows Vulkan b13304")
 
 
-def _stage_runtime(root: Path, resources: ExitStack) -> Path:
+def _snapshot(root: Path, resources: ExitStack) -> Path:
     """Run from a dedicated snapshot so later additions to root cannot become backends."""
     stage = Path(resources.enter_context(tempfile.TemporaryDirectory(prefix="cc-vulkan-")))
     paths = _binaries(root)
@@ -88,13 +88,18 @@ def _stage_runtime(root: Path, resources: ExitStack) -> Path:
             timeout=10,
             creationflags=subprocess.CREATE_NO_WINDOW,
         )
+    return stage
+
+
+def _stage_runtime(root: Path, resources: ExitStack) -> Path:
+    stage = _snapshot(root, resources)
     verify_runtime(stage)
     return stage
 
 
-async def _prepare(root: Path, resources: ExitStack) -> Path:
+async def _prepare(root: Path, resources: ExitStack, *, stage_fn=None) -> Path:
     # A cancelled to_thread keeps copying. Join it before closing any handles.
-    task = asyncio.create_task(asyncio.to_thread(_stage_runtime, root, resources))
+    task = asyncio.create_task(asyncio.to_thread(stage_fn or _stage_runtime, root, resources))
     try:
         return await asyncio.shield(task)
     except asyncio.CancelledError:
