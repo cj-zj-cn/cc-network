@@ -1,12 +1,114 @@
-# CC Network · Windows 模型大厅
+# CC Network · 两台 Windows 电脑一起运行大模型
 
-**[Windows 中文使用说明](WINDOWS.md)** · [CC Inference 主项目](https://github.com/cj-zj-cn/cc-inference)
+**[登录 GitHub 下载 Windows x64 便携包](https://github.com/cj-zj-cn/cc-network/actions/runs/49488925403/artifacts/16855425911)** · [两地组网](#两地如何连接) · [A 发起](#a-电脑如何发起) · [B 加入](#b-电脑如何加入) · [完整操作手册](WINDOWS.md)
 
-解压完整的 Windows x64 便携包，双击 `CC-Network.exe`。源码用户可双击 `Start-CC.cmd`。在可信小组中，用单文件 GGUF 发起组队、贡献显卡承担连续层段，或直接选择已就绪的模型提问。右上角保留本机 Ollama 问答和独立账本自检。所有贡献仅作试算，无真实 CC 收付。
+CC Network 让两台电脑的显卡分别计算同一个模型的不同层。A 保存模型文件、创建小组，B 从模型大厅加入并贡献部分显存。两台都通过分层核验后，任一成员都可以在大厅提问。组队失败时客户端不会自动改用单机回答。
 
-**仅限成员互相信任、无敏感数据的隔离私网。** 请阅读 [RPC 风险说明](https://github.com/ggml-org/llama.cpp/blob/master/tools/rpc/README.md)。程序不会自动加入小组或共享显卡。目前已做单机单卡多进程回环实验和调度模拟，跨物理机验收仍待完成。[操作和复现步骤](WINDOWS.md)
+> **测试版，仅限相互信任的设备和隔离私网。** 如果两台电脑在不同地方，先按下方说明建立双机私网。不要将小组端口或原始 RPC 暴露到公网。参与者可能接触问题、回答和模型权重，请勿输入敏感信息。使用前请阅读 [llama.cpp 的 RPC 风险说明](https://github.com/ggml-org/llama.cpp/blob/b13304/tools/rpc/README.md)。
 
-本分支基于 [mycellm v0.8.0](https://github.com/mycellm/mycellm/tree/2465f52c86e91b9237ce9fb3a27b8691e82ceab6)，增加原生 Windows 兼容、中文桌面入口和独立 CC 测试账本，修复跟踪节点的交易原子性和去重问题。保留 [Apache 2.0](LICENSE) 与 [NOTICE](NOTICE)。
+## 两台电脑各需要什么
+
+| 准备项 | A 电脑 · 发起人 | B 电脑 · 贡献者 |
+| --- | --- | --- |
+| 客户端 | Windows x64，完整解压便携包 | 同一个版本，完整解压便携包 |
+| 显卡 | 支持 Vulkan，承担模型开头的层 | 支持 Vulkan，补齐剩余层 |
+| 模型 | 一份完整的本地模型文件 | **不用安装 Ollama，也不用另下完整模型** |
+| 连接 | 创建私有小组并保持在线 | 收到一次性邀请后加入，保持在线 |
+
+登录 GitHub 后下载。若上方链接已过期，打开 [Windows 构建列表](https://github.com/cj-zj-cn/cc-network/actions/workflows/windows.yml?query=branch%3Acodex%2Fwindows-cc-v01)，选最近一次有绿色对勾的构建，在 **Artifacts** 里点 **CC-Network-Windows-x64**。也可以由 A 把同一份原始 ZIP 私下传给 B。GitHub 的 **Code → Download ZIP** 只包含源码。
+
+两边都先解压到普通文件夹，保留 `CC-Network.exe` 旁边的 `runtime` 文件夹，然后双击 `CC-Network.exe`。便携包已带推理引擎，无需安装 Python。程序尚未做代码签名，首次打开不会自动联网组队、定位或共享显卡。
+
+<details>
+<summary>如何核对上方下载包？</summary>
+
+上方直链对应 [Windows 构建 49488925403](https://github.com/cj-zj-cn/cc-network/actions/runs/49488925403)，源代码版本为 [4352826](https://github.com/cj-zj-cn/cc-network/commit/4352826793733e507b2979512c10a190c284da78)。在 ZIP 所在文件夹打开 PowerShell，执行以下命令。
+
+```powershell
+Get-FileHash .\CC-Network-Windows-x64.zip -Algorithm SHA256
+```
+
+仅该次 GitHub 构建的 ZIP 对应 `eedd80f80a154db8405ef6f569421e43a78dba65f86585b24af3bfde7cb14ada`。其他版本请核对各自构建日志中的摘要。
+
+</details>
+
+## 两地如何连接
+
+同一隔离局域网里的两台可信电脑，可直接用 A 在该网络的 IPv4 地址。**两台电脑分别通过互联网接入时，先建立只有这两台设备的加密虚拟私网。** 客户端没有内置跨公网组网服务。
+
+1. 例如按 [ZeroTier 官方双机指南](https://docs.zerotier.com/quickstart/)创建一个专用的私有网络。两边安装 [Windows 客户端](https://www.zerotier.com/download/)，用同一个 Network ID 加入。
+2. 在网络管理页核对设备编号，只授权 A 和 B。等两边都获得虚拟 IPv4 地址（Managed IP）。选与两地现有网络不冲突的私有网段。
+3. A 创建小组时填 **A 自己的虚拟 IPv4**。客户端接受 `10.x.x.x`、`172.16.x.x` 至 `172.31.x.x` 和 `192.168.x.x`。`127.0.0.1` 只能在本机自测。公网 IP 和 [Tailscale 默认的 100.64.0.0/10 地址](https://tailscale.com/docs/concepts/tailscale-ip-addresses)不能直接使用。
+4. **虚拟网络 ID 与 CC Network 邀请分两步使用**。加入虚拟网络后，B 还要用 A 从 CC Network 复制的邀请进入模型大厅。无需在路由器上做公网端口映射。
+
+### 先看上传速度
+
+B 首次加载可能要通过私网接收数 GB 权重。以本文的 18＋30 层为例，后 30 层仅分层权重就约 4.92 GB。若有效传输速度为 100 Mbps，仅这部分就约需 394 秒，已超过当前[引擎启动时限](src/mycellm/cluster/runtime.py)的 300 秒。实际还要计算文件校验、其他张量传输和试推理时间。
+
+异地测试可优先让上行更快、能承担更多层的一方保存模型并发起。若链路太慢，先在有线隔离局域网验收。能加入大厅只说明入组成功，无法保证模型能按时加载。
+
+## A 电脑如何发起
+
+1. 准备 [Qwen2.5 14B Instruct](https://ollama.com/library/qwen2.5:14b)。已有完整的单文件 GGUF v3 可直接进入第 2 步。使用 [Ollama for Windows](https://ollama.com/download/windows) 时，在 PowerShell 执行下方命令，等待下载校验成功。两种方式任选其一。
+
+   ```powershell
+   ollama pull qwen2.5:14b
+   ```
+
+2. 打开 CC Network，点 **创建私有小组**，把默认的 `127.0.0.1` 换成上面选好的 A 电脑私网 IPv4。
+3. 点 **选 Ollama** → **qwen2.5:14b**，或点 **选 GGUF** 打开本地文件。模型越大，读取和校验所需时间越长。无需提前在 Ollama 中运行该模型。
+4. 查看预计显存、允许分配的层数和还缺多少层，点 **确认共享**。先看看大厅中模型是否出现。只有 A 时显示 **就绪 0** 属于正常现象。
+5. 等 B 准备好再点 **复制邀请**，通过私密渠道发给 B。每份邀请限用一次，10 分钟失效。过期后重新复制，切勿把邀请贴到 GitHub 或公开截图中。
+
+![A 选择 Qwen2.5 14B 后，确认共享 18 层，预计使用 4.6 GiB 显存，还缺 30 层](docs/screenshots/windows-14b-share.png)
+
+<details>
+<summary>不用 Ollama，如何下载并合并 Qwen 官方的三个 GGUF 分片？</summary>
+
+在 [Qwen 官方 ModelScope 文件列表](https://modelscope.cn/models/Qwen/Qwen2.5-14B-Instruct-GGUF/files)中找到名称以 `qwen2.5-14b-instruct-q4_k_m-` 开头的三份文件。只在 A 上下载，保留原名。合并时分片和输出会同时存在，建议先留出 20 GB 磁盘空间。
+
+在 `CC-Network.exe` 旁新建 `Models` 文件夹，把三份分片都放进去。在 **EXE 所在文件夹** 打开 PowerShell，运行下面的命令。[合并工具](https://github.com/ggml-org/llama.cpp/blob/b13304/tools/gguf-split/README.md)会从第一份文件的名字找到其余两份。
+
+```powershell
+.\runtime\llama-gguf-split.exe --merge .\Models\qwen2.5-14b-instruct-q4_k_m-00001-of-00003.gguf .\Models\Qwen2.5-14B-Instruct-Q4_K_M.gguf
+```
+
+合并成功后点 **选 GGUF**，选择 `Models\Qwen2.5-14B-Instruct-Q4_K_M.gguf`。单独的 `00001-of-00003` 不能直接运行。此方式下，模型在大厅可能显示为 `qwen2.5-14b-instruct`。
+
+</details>
+
+## B 电脑如何加入
+
+1. 确认已与 A [连入同一个隔离私网](#两地如何连接)。打开 `CC-Network.exe`，点 **使用邀请加入**，粘贴 A 发来的 CC Network 邀请。无需另建小组。
+2. 在大厅找到 A 发布的 **Qwen2.5 14B**，核对量化为 Q4_K_M、总层数为 48。点 **检测显卡**，查看本机空闲显存与预计可承担层数。客户端使用第一张 Vulkan 显卡，每台电脑同一时间仅承诺一份算力。
+3. 选中模型，点 **为所选模型贡献算力**。确认愿意承担的层数，检查预计显存和剩余缺口，然后点 **确认共享**。若上限低于缺口，可先关闭占显存的程序再检测，或邀请更多可信电脑。
+4. 保持客户端打开。**调配中** 表示正在加载和核验。出现 **就绪 1、空闲 1** 后，选择该模型，输入问题并点 **发送**。结束时点 **停止共享**，正在使用这台电脑的回答会中断。
+
+下图是在同一台电脑上用第二个临时身份演示的加入界面。示例中即使再提供 19 层，仍缺 11 层。异地使用时请按上文填写虚拟私网地址，不要照抄图中的回环地址。
+
+![B 加入小组后看到 48 层的 Qwen 模型，左侧可选择为该模型贡献算力](docs/screenshots/windows-14b-join.png)
+
+## 怎样确认确实用了两张显卡
+
+这次选用的 Q4_K_M 文件约 9.0 GB（约 8.37 GiB），共 48 层。用 6 GiB 和 8 GiB 两张卡时，文件大小超过任一单卡的专用显存。模型还要预留缓存和运行开销，实际分配以检测结果为准。
+
+| 观察位置 | 示例和判断方法 |
+| --- | --- |
+| A 单独登记 | A 估算能承担 18 层，大厅显示还缺 30 层，不能接单。 |
+| B 加入 | 以本例的量化和 2,048 个 token 的上下文估算，B 需预留约 6.62 GiB **空闲**显存来补 30 层。建议检测时有约 7 GiB 空闲。 |
+| 查看各组 | 在两台电脑核对不同设备编号和层段。示例为 A 第 1–18 层、B 第 19–48 层，合计 48 层，连续且无重复。已就绪后“下组缺层”指下一组。 |
+| 实际问答 | 在大厅发送“只回答数字，23 加 19 等于几？”。预期得到 42。核对这次回答的两段路径、两台电脑的专用显存变化和试算记录。仅凭答案正确无法验证分层。 |
+| 中断与恢复 | 再要求生成一篇长文，输出途中让 B 点 **停止共享**。确认本次标为不完整、不新增试算，唯一一组失效。B 重新贡献并就绪后，手动重试。 |
+
+同一模型可以有多组设备。新成员优先补缺层，同一份算力不会重复分配。位置可选，客户端根据可用性、预计耗时和粗略区域选组。贡献与可用性仅作试算，无真实 CC 收付。
+
+**验证进度**　已在一台 RTX 3050 6 GB 电脑上验证 14B 的文件合并、模型识别、显存估算、发布、邀请入组与缺层拒单。此前还用单卡多进程完成了 3B 分层推理和 100 个模拟节点的调度测试。两台物理机运行 14B 和跨互联网虚拟私网的性能仍待实测。
+
+若邀请失败，先核对两边是否在同一私网、邀请是否有效。需要防火墙放行时，只允许可信 B 在专用私网访问 A 界面显示的小组 TCP 端口。不要关闭防火墙或单独运行 RPC 服务。[更多排查与源码运行方法](WINDOWS.md) · [CC Inference 项目](https://github.com/cj-zj-cn/cc-inference)
+
+---
+
+本分支基于 [mycellm v0.8.0](https://github.com/mycellm/mycellm/tree/2465f52c86e91b9237ce9fb3a27b8691e82ceab6)，保留 [Apache 2.0](LICENSE) 与 [NOTICE](NOTICE)。
 
 <details>
 <summary>原项目说明（其中的安装脚本、公众服务和加入网络命令属于上游项目）</summary>
