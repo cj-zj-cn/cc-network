@@ -12,7 +12,7 @@ permissions:
 jobs:
   windows:
     runs-on: windows-latest
-    timeout-minutes: 20
+    timeout-minutes: 35
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -24,21 +24,39 @@ jobs:
         env:
           PYTHONUTF8: '1'
           NO_PROXY: 'localhost,127.0.0.1,::1'
+      - name: Check out pinned Qwen2 layer worker
+        uses: actions/checkout@v4
+        with:
+          repository: cj-zj-cn/llama.cpp
+          ref: 363983d1eeab3d134434caf6c4e99fdd4eae8b8f
+          path: cc-engine
+          persist-credentials: false
       - name: Build with pinned llama.cpp Vulkan runtime
         shell: pwsh
         run: |
           $archive = Join-Path $env:RUNNER_TEMP 'runtime.zip'
           $url = python -c "from mycellm.cluster.runtime import RUNTIME_URL; print(RUNTIME_URL)"
           Invoke-WebRequest -Uri $url -OutFile $archive
-          python scripts/build_windows.py --runtime-zip $archive
+          $expected = python -c "from mycellm.cluster.runtime import RUNTIME_SHA256; print(RUNTIME_SHA256)"
+          if ((Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash -ne $expected) {
+            throw 'Unexpected Vulkan archive'
+          }
+          $runtime = Join-Path $env:RUNNER_TEMP 'cc-ggml'
+          Expand-Archive -LiteralPath $archive -DestinationPath $runtime
+          & .\cc-engine\examples\cc-split\build.ps1 -Runtime $runtime
+          if ($LASTEXITCODE) { throw 'Could not compile cc-split' }
+          python scripts/build_windows.py --runtime-zip $archive --split-worker cc-engine\build-cc-split\cc-split.exe
+          if ($LASTEXITCODE) { throw 'Desktop build failed' }
       - name: Verify desktop and disposable CC ledger
         shell: pwsh
         run: |
           $test = Start-Process -FilePath dist\CC-Network.exe -WindowStyle Hidden -ArgumentList '--check','smoke.json' -PassThru -Wait
           if ($test.ExitCode -ne 0) { throw 'Desktop check failed' }
           $data = Get-Content -Raw smoke.json | ConvertFrom-Json
-          if ($data.window -ne 'ok' -or $data.lobby -ne 'ok' -or ($data.ledger -join ',') -ne '6000000000,4000000000,2000000000') { throw 'Unexpected result' }
+          if ($data.window -ne 'ok' -or $data.lobby -ne 'ok' -or $data.paired -ne 'ok' -or ($data.ledger -join ',') -ne '6000000000,4000000000,2000000000') { throw 'Unexpected result' }
           python -c "from pathlib import Path; from mycellm.cluster.runtime import verify_runtime; verify_runtime(Path('dist/runtime'))"
+          if ($LASTEXITCODE) { throw 'Unexpected private runtime' }
+          python -c "from pathlib import Path; from mycellm.cluster.split_runtime import digest; p=Path('dist/split'); assert digest(p) == (p/'cc-split.sha256').read_text(encoding='ascii')"
       - uses: actions/upload-artifact@v4
         with:
           name: CC-Network-Windows-x64
