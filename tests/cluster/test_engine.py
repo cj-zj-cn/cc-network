@@ -36,7 +36,7 @@ def test_bad_gguf(tmp_path, bad):
         inspect_model(path)
 
 
-def gguf():
+def gguf(**metadata):
     def string(s):
         return struct.pack("<Q", len(s)) + s.encode()
 
@@ -49,6 +49,7 @@ def gguf():
         "qwen2.attention.head_count": 4,
         "qwen2.attention.head_count_kv": 2,
         "qwen2.embedding_length": 128,
+        **metadata,
     }
     header = struct.pack("<4sIQQ", b"GGUF", 3, 3, len(fields))
     for k, v in fields.items():
@@ -69,6 +70,33 @@ def test_model(tmp_path):
     assert model.name == "tiny" and model.layers == 2 and model.context == 2048
     assert model.quantization == "Q4_K_M"
     assert model.capacity(0) == 0 and model.capacity(1 << 30) == 2
+
+
+@pytest.mark.parametrize("count", [0, 1])
+def test_complete_single_file_gguf(tmp_path, count):
+    path = tmp_path / "model.gguf"
+    path.write_bytes(gguf(**{"split.no": 0, "split.count": count, "split.tensors.count": 3}))
+    assert inspect_model(path).layers == 2
+
+
+@pytest.mark.parametrize(
+    "metadata",
+    [
+        {"split.count": 2},
+        {"split.count": 1, "split.no": 1},
+        {"split.count": 1, "split.tensors.count": 4},
+        {"split.count": 0, "split.no": 1, "split.tensors.count": 3},
+        {"split.count": 0, "split.no": 0, "split.tensors.count": 2},
+        {"split.count": 0, "split.no": 0},
+        {"split.count": 0, "split.tensors.count": 3},
+        {"split.count": 0, "split.no": 0, "split.tensors.count": 3, "qwen2.block_count": 3},
+    ],
+)
+def test_reject_incomplete_or_inconsistent_split(tmp_path, metadata):
+    path = tmp_path / "invalid.gguf"
+    path.write_bytes(gguf(**metadata))
+    with pytest.raises(ValueError):
+        inspect_model(path)
 
 
 @pytest.mark.parametrize(

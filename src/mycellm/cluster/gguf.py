@@ -188,6 +188,8 @@ def inspect_model(path: str | Path) -> Model:
         name = meta.get("general.name", path.stem)
         quant = _QUANT.get(number("general.file_type", minimum=0))
         align = number("general.alignment", 32, maximum=4096)
+        # llama-gguf-split --merge leaves the index and total, but resets the count.
+        merged = number("split.count", 1, minimum=0, maximum=1) == 0
         if (
             not isinstance(arch, str)
             or not re.fullmatch("[a-z0-9_]{1,64}", arch)
@@ -196,7 +198,8 @@ def inspect_model(path: str | Path) -> Model:
             or not 1 <= len(name) <= 256
             or not quant
             or align & (align - 1)
-            or number("split.count", 1) != 1
+            or number("split.no", None if merged else 0, minimum=0) != 0
+            or number("split.tensors.count", None if merged else tensors) != tensors
         ):
             raise ValueError("不支持的 GGUF 模型")
         layers = number(f"{arch}.block_count", minimum=2, maximum=512)
