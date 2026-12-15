@@ -262,13 +262,28 @@ def test_request_handles_and_reassign_idle_workers():
     assert not pool.plan(MODEL).busy
 
 
-def test_keep_large_flexible_gpu_for_second_host():
+@pytest.mark.parametrize("start", [9, 0])
+@pytest.mark.parametrize("large,small", [("large", "small"), ("z", "c")])
+def test_keep_large_flexible_gpu_for_second_host(start, large, small):
     pool = Pool()
     pool.offer(Offer("a", MODEL, 9, host=True))
     pool.offer(Offer("b", MODEL, 1, host=True))
-    pool.offer(Offer("flex", MODEL, 9))
-    pool.offer(Offer("last", MODEL, 1, start=9))
-    assert {p.devices for p in pool.plan(MODEL).paths} == {("a", "last"), ("b", "flex")}
+    pool.offer(Offer(large, MODEL, 9))
+    pool.offer(Offer(small, MODEL, 1, start=start))
+    paths = pool.plan(MODEL).paths
+    assert {p.devices for p in paths} == {("a", small), ("b", large)}
+    for path in paths:
+        activate(pool, path)
+    assert len(pool.plan(MODEL).ready) == 2
+
+
+@pytest.mark.parametrize("slow_region", [None, (22.01, 114)])
+def test_measured_worker_preferred_over_closer_or_unlocated_slow_peer(slow_region):
+    pool = Pool()
+    pool.offer(Offer("h", MODEL, 4, host=True, region=HK))
+    pool.offer(Offer("slow", MODEL, 6, region=slow_region, metrics=Metrics(rtt_ms=10_000)))
+    pool.offer(Offer("fast", MODEL, 6, region=(22.02, 114), metrics=Metrics(rtt_ms=2)))
+    assert pool.plan(MODEL).paths[0].devices == ("h", "fast")
 
 
 def test_prefer_fewer_workers_and_rotate_equivalent_guests():

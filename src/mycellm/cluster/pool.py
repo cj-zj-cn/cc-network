@@ -143,15 +143,19 @@ def _assemble(host, workers, availability, last_used):
     rarity = [0.0]
     for count in availability:
         rarity.append(rarity[-1] + 1 / max(1, count))
-    ranked = sorted(
-        workers,
-        key=lambda o: (
-            _distance(host.region, o.region),
-            o.metrics.seconds(1),
-            last_used.get(o.device, 0),
-            o.device,
-        ),
-    )
+    # If a peer in an interchangeable set has no location, compare that
+    # set by measured performance alone. Otherwise prefer a nearby region
+    # within a quarter-second service band, then measurements over distance.
+    unlocated = {(o.start, o.stop, o.capacity) for o in workers if o.region is None}
+
+    def preference(o):
+        eta = o.metrics.seconds(1)
+        band = 0
+        if (o.start, o.stop, o.capacity) not in unlocated:
+            band = int(_distance(host.region, o.region) / 200)
+        return (eta // 0.25, band, eta, last_used.get(o.device, 0), o.device)
+
+    ranked = sorted(workers, key=preference)
     states = [(end, (), 0.0, initial)]
     best = (tuple(range(end, total)), initial)
     for _ in range(15):
@@ -167,7 +171,10 @@ def _assemble(host, workers, availability, last_used):
                 stop = min(o.stop, start + o.capacity)
                 holes = gaps + tuple(range(pos, start))
                 penalty = rarity[o.stop] - rarity[stop] + rarity[start] - rarity[o.start]
-                score = cost + penalty + rank / (1000 * len(ranked))
+                # Equally eligible workers may have different capacities.
+                # Keep the larger one free if either can finish this path.
+                unused = min(o.capacity, o.stop - o.start) - (stop - start)
+                score = cost + penalty + (unused + rank / len(ranked)) / 1000
                 new = Path(host.key, path.devices + (o.device,), path.counts + (stop - start,))
                 choices.append((stop, holes, score, new))
         if not choices:
