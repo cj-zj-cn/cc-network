@@ -57,6 +57,35 @@ def test_borrow():
     assert len(leased) == len(set(leased))
 
 
+def test_wider_group_gets_a_turn_with_a_shared_final_layer():
+    pool = Pool()
+    pool.offer(Offer("a", MODEL, 8, host=True))
+    pool.offer(Offer("b", MODEL, 9, host=True))
+    pool.offer(Offer("nine", MODEL, 1, start=8, stop=9))
+    pool.offer(Offer("ten", MODEL, 1, start=9))
+    hosts = []
+    for _ in range(4):
+        (candidate,) = pool.plan(MODEL).paths
+        lease = activate(pool, candidate)
+        hosts.append(lease.host)
+        assert pool.release(lease)
+    assert hosts == ["b", "a"] * 2
+    pool.offer(Offer("extra", MODEL, 1, start=9))
+    assert len(pool.plan(MODEL).paths) == 2
+
+
+def test_fairness_does_not_reduce_the_number_of_complete_groups():
+    pool = Pool()
+    for name in ("b", "c"):
+        pool.offer(Offer(name, MODEL, 9, host=True))
+        pool.offer(Offer(name + "-gpu", MODEL, 1))
+    leases = [activate(pool, p) for p in pool.plan(MODEL).paths]
+    for lease in leases:
+        assert pool.release(lease)
+    pool.offer(Offer("a", MODEL, 8, host=True))
+    assert {p.host for p in pool.plan(MODEL).paths} == {"b", "c"}
+
+
 def test_bottleneck():
     pool = Pool()
     for i in range(10):

@@ -130,6 +130,7 @@ class Directory:
         path = self.paths.pop(job, None)
         if path is None:
             return
+        self.measured.pop(path.host, None)
         self.room.cancel(job)
         self.deadlines.pop(job).cancel()
         self._cancel(job)
@@ -137,27 +138,32 @@ class Directory:
             self.pool.finish(order.handle)
             self.tasks.spawn(self._end(order, complete=False))
         self.pool.release(path)
-        # Remove even the survivors from planning until each confirms local teardown.
+        # Keep the whole retiring group out of planning until teardown settles.
+        retiring = []
         for device in path.devices:
             self.pool.withdraw(device)
             if device == failed:
                 self._withdraw(device)
             if device in self.room.roster:
                 self.stopping[device] = job
-                self.tasks.spawn(self._release(device, job, device == failed))
+                retiring.append(device)
+        self.tasks.spawn(self._release(retiring, job, failed))
 
-    async def _release(self, device, job, failed):
-        try:
-            await self._call(device, "release", job, 30, failed=failed)
-        except Exception:
+    async def _release(self, devices, job, failed):
+        async def stop(device):
             if self.stopping.get(device) == job:
+                await self._call(device, "release", job, 30, failed=device == failed)
+
+        results = await asyncio.gather(*(stop(d) for d in devices), return_exceptions=True)
+        for device, result in zip(devices, results):
+            if self.stopping.get(device) != job:
+                continue
+            del self.stopping[device]
+            if isinstance(result, BaseException):
                 self._withdraw(device)
-        finally:
-            if self.stopping.get(device) == job:
-                del self.stopping[device]
-                if device in self.offers:
-                    self.pool.offer(self.offers[device])
-                self._schedule()
+            elif device in self.offers:
+                self.pool.offer(self.offers[device])
+        self._schedule()
 
     def _schedule(self):
         if self.tasks.closed:

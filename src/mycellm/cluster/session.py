@@ -103,6 +103,7 @@ class Session:
         self.key: Key | None = None
         self.route: Route | None = None
         self.model: Model | None = None
+        self._worker_budget: tuple[int, int] | None = None
         self.capacity = 0
         self.earned = self.credit = 0
         self._claim = ExitStack()
@@ -292,10 +293,15 @@ class Session:
                 raise RuntimeError("共享请求已取消")
             if not await self.probe():
                 raise RuntimeError("请检查 Vulkan 运行库和显卡")
+            budget = None
             if model:
                 capacity = model.capacity(self.gpu.free_bytes)
             else:
-                capacity = next((e.capacity for e in await self.lobby() if e.key == key), 0)
+                entry = next((e for e in await self.lobby() if e.key == key), None)
+                if not entry:
+                    raise RuntimeError("模型不可用或显存不足")
+                capacity = entry.capacity
+                budget = (entry.overhead_bytes, entry.layer_bytes)
             capacity = min(capacity, key.layers - 1)
             if limit is not None:
                 if type(limit) is not int or limit <= 0:
@@ -310,6 +316,7 @@ class Session:
                 raise RuntimeError("共享请求已取消")
             self._claim.enter_context(self._slot())
             self.key, self.capacity, self.model = key, capacity, model
+            self._worker_budget = budget
             try:
                 await self.member.request("offer", data)
             except BaseException:
@@ -390,6 +397,7 @@ class Session:
             self._emit("released")
         if withdraw:
             self.key = self.model = None
+            self._worker_budget = None
             self.capacity = 0
             self._claim.close()
 
@@ -447,13 +455,15 @@ class Session:
     async def _start(self, data, leader):
         path = _route(data["path"])
         job = data["job"]
+        count = path.counts[path.devices.index(self.id)]
         if (
             self.route
             or self.key != path.key
             or str(path.lease) != job
             or leader != (self.id == path.host)
             or leader != (self.model is not None)
-            or not 1 <= path.counts[path.devices.index(self.id)] <= self.capacity
+            or type(count) is not int
+            or not 1 <= count <= self.capacity
         ):
             raise ValueError
         self._active = Engine(self.runtime_dir) if leader else Worker(self.runtime_dir)
@@ -468,6 +478,8 @@ class Session:
                 raise ValueError
             result = dict(layers=[layers[i] for i in range(path.key.layers)])
         else:
+            overhead, layer = self._worker_budget
+            self._active.required_bytes = overhead + layer * count
             port = await self._active.start()
             self.member.allow(job, path.host, port, TTL)
             result = {}

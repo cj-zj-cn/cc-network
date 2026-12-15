@@ -282,12 +282,17 @@ class Native:
 
 
 class Worker(Native):
+    required_bytes = 1  # Standalone probes have no assigned split.
+
     async def start(self) -> int:
         return await self._start(self._listen)
 
     async def _listen(self) -> int:
-        if not await probe(self.root):
+        gpu = await probe(self.root)
+        if not gpu:
             raise RuntimeError("未检测到 Vulkan 显卡")
+        if gpu.free_bytes < self.required_bytes:
+            raise RuntimeError("剩余显存不足以执行分层计划")
         async with asyncio.timeout(20):
             await self._launch("ggml-rpc-server.exe", "--device", "Vulkan0")
             _, writer = await asyncio.open_connection(HOST, self.port)

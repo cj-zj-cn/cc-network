@@ -2,12 +2,13 @@
 
 import asyncio
 import sys
-from secrets import token_hex
 from contextlib import nullcontext
+from itertools import count
+from secrets import token_hex
 
 import pytest
 
-from mycellm.cluster import session
+from mycellm.cluster import _directory, runtime, session
 from mycellm.cluster.engine import GPU, Model
 from mycellm.inference.base import InferenceChunk
 
@@ -199,6 +200,104 @@ async def test_lending_only_when_idle_and_challenge(group, model):
     await wait_for(e, lambda m: m.ready and m.ready[0].host == b.id)
     await d.contribute(key)
     await wait_for(e, lambda m: len(m.ready) == 2)
+
+
+@pytest.mark.parametrize("last", ["leader", "worker", "timeout"])
+async def test_lending_waits_for_the_whole_group(group, model, monkeypatch, last):
+    a, b, x, y, guest = group
+
+    async def probe(root):
+        return GPU("Vulkan0", "test", 400, 500)
+
+    monkeypatch.setattr(session, "probe", probe)
+    key = await a.publish(model, limit=2)
+    await b.publish(model, limit=3)
+    await x.contribute(key, limit=1)
+    await y.contribute(key, limit=1)
+    old = (await wait_for(guest, lambda m: m.ready)).ready[0]
+    assert old.devices == (b.id, x.id)
+    call = a._directory._call
+    first, delayed, resume = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    async def hold_ack(device, op, job, *args, **kwargs):
+        result = await call(device, op, job, *args, **kwargs)
+        if op == "release" and job == str(old.lease):
+            if device == (b.id if last == "leader" else x.id):
+                delayed.set()
+                await resume.wait()
+                if last == "timeout":
+                    raise TimeoutError
+            else:
+                first.set()
+        return result
+
+    monkeypatch.setattr(a._directory, "_call", hold_ack)
+    try:
+        await b.lend()
+        await asyncio.wait_for(asyncio.gather(first.wait(), delayed.wait()), 5)
+        (entry,) = await guest.lobby()
+        assert not entry.ready and not entry.loading
+        assert entry.candidates == 2  # only a and y until both releases settle
+    finally:
+        resume.set()
+    entry = await wait_for(guest, lambda m: m.ready)
+    (route,) = entry.ready
+    if last == "timeout":
+        assert entry.candidates == 3 and route.devices == (b.id, y.id)
+    else:
+        assert route.host == a.id and set(route.devices[1:]) == {x.id, y.id}
+
+
+async def test_new_worker_resets_the_hosts_previous_measurements(group, model, monkeypatch):
+    a, _, x, y, guest = group
+    key = await a.publish(model)
+    await x.contribute(key)
+    await wait_for(guest, lambda m: m.ready)
+    monkeypatch.setattr(_directory, "monotonic", count().__next__)
+    Compute.finish.set()
+    answer = await guest.chat(key, "stop")
+    assert answer.complete and answer.ttft_s > 0
+    await x.withdraw()
+    await y.contribute(key)
+    await wait_for(guest, lambda m: m.ready)
+    selected = []
+    guest.emit = lambda event, data: selected.append(data) if event == "selected" else None
+    assert (await guest.chat(key, "stop")).complete
+    assert selected[0]["estimate"]["ttft_s"] == 0
+
+
+@pytest.mark.parametrize("free", [0, 299, 300])
+async def test_worker_checks_local_memory_before_opening_rpc(group, model, monkeypatch, free):
+    a, _, x, y, guest = group
+    key = await a.publish(model)
+
+    # Pledge three layers. Only two are assigned, requiring 100 + 2 * 100 bytes.
+    async def registration_probe(root):
+        return GPU("Vulkan0", "test", 400, 500)
+
+    async def probe(root):
+        return GPU("Vulkan0", "test", free, 500)
+
+    class LocalWorker(runtime.Worker):
+        # Exercise the native startup checks with only the RPC executable replaced.
+        async def _launch(self, *args):
+            self.echo = EchoWorker(self.root)
+            self.port = await self.echo.start()
+            self._process = self.echo.child
+
+    monkeypatch.setattr(session, "probe", registration_probe)
+    monkeypatch.setattr(runtime, "probe", probe)
+    monkeypatch.setattr(session, "Worker", LocalWorker)
+    await x.contribute(key)
+    entry = await wait_for(guest, lambda m: m.ready or (not m.loading and m.hosts == 1))
+    if free == 300:
+        assert entry.ready[0].devices == (a.id, x.id)
+    else:
+        assert not entry.ready and entry.candidates == 1
+        monkeypatch.setattr(session, "Worker", EchoWorker)
+        await y.contribute(key)
+        replacement = await wait_for(guest, lambda m: m.ready)
+        assert replacement.ready[0].devices == (a.id, y.id)
 
 
 async def test_restart_revoke_and_forget(group, model):

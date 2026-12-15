@@ -191,7 +191,7 @@ def _assemble(host, workers, availability, last_used, conserve):
     return best
 
 
-def _pack(key, hosts, workers, used, *, conserve):
+def _pack(key, hosts, workers, used, *, conserve, fair=True):
     paths = []
     missing = tuple(range(key.layers))
     while hosts:
@@ -201,7 +201,10 @@ def _pack(key, hosts, workers, used, *, conserve):
             shape = (min(host.capacity, host.stop), host.region)
             if shape not in candidates:
                 candidates[shape] = _assemble(host, workers, supply, used, conserve)
-        missing, path = min(candidates.values(), key=lambda x: (len(x[0]), len(x[1].devices)))
+        missing, path = min(
+            candidates.values(),
+            key=lambda x: (len(x[0]), used.get(x[1].host, 0) if fair else 0, len(x[1].devices)),
+        )
         if missing:
             break
         paths.append(path)
@@ -254,10 +257,15 @@ class Pool:
         workers = [o for o in free if not o.host]
         availability = _availability(key, free)
         paths, missing = _pack(key, hosts, workers, used, conserve=False)
-        # A slower worker is worth choosing for its smaller capacity only
-        # when the alternative actually makes another complete path possible.
-        if 0 < len(paths) < len(hosts):
-            alternative, gaps = _pack(key, hosts, workers, used, conserve=True)
+        # Only give up rotation or a faster worker to complete more groups.
+        # Equal host histories make the width-first passes redundant.
+        alternatives = [(True, True)]
+        if len({used.get(o.device, 0) for o in hosts}) > 1:
+            alternatives.extend([(False, False), (False, True)])
+        for fair, conserve in alternatives:
+            if not paths or len(paths) == len(hosts):
+                break
+            alternative, gaps = _pack(key, hosts, workers, used, conserve=conserve, fair=fair)
             if len(alternative) > len(paths):
                 paths, missing = alternative, gaps
         return Plan(tuple(paths), missing, availability, loading, ready, busy)
