@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import re
 from collections.abc import AsyncIterator, Iterable, Sequence
 
@@ -12,7 +13,17 @@ import httpx
 from mycellm.inference.base import InferenceChunk
 
 from .gguf import Model, inspect_model
-from .runtime import HOST, RUNTIME_SHA256, RUNTIME_URL, GPU, Native, Worker, devices, probe
+from .runtime import (
+    HOST,
+    RUNTIME_SHA256,
+    RUNTIME_URL,
+    GPU,
+    Native,
+    Worker,
+    devices,
+    probe,
+    read_lock,
+)
 
 __all__ = [
     "RUNTIME_SHA256",
@@ -98,7 +109,7 @@ async def _decode(lines: AsyncIterator[str]) -> AsyncIterator[InferenceChunk]:
 
 class Engine(Native):
     _verified = False
-    _busy = False
+    _stream_process = None
 
     async def start(
         self, model: Model, peers: Sequence[int], counts: Sequence[int]
@@ -117,11 +128,17 @@ class Engine(Native):
             or sum(counts) != model.layers
         ):
             raise ValueError("无效的回环端口或分层计划")
-        if await asyncio.to_thread(inspect_model, model.path) != model:
-            raise ValueError("GGUF 摘要或元数据已改变")
+        with read_lock(model.path):
+            identity = model.path.stat()
+            if await asyncio.to_thread(inspect_model, model.path) != model:
+                raise ValueError("GGUF 摘要或元数据已改变")
+            endpoints = [f"{HOST}:{port}" for port in peers]
+            gpus = await devices(self.root, *endpoints)
+            if not os.path.samestat(identity, model.path.stat()):
+                raise ValueError("GGUF 文件已改变")
+            return await self._load_locked(model, endpoints, counts, gpus)
 
-        endpoints = [f"{HOST}:{port}" for port in peers]
-        gpus = await devices(self.root, *endpoints)
+    async def _load_locked(self, model, endpoints, counts, gpus):
         remote = {gpu.name: gpu for gpu in gpus if gpu.device.startswith("RPC")}
         local = next((gpu for gpu in gpus if gpu.device == "Vulkan0"), None)
         if not local or len(gpus) != len(counts) or set(remote) != set(endpoints):
@@ -203,18 +220,21 @@ class Engine(Native):
                     yield chunk
 
     async def stream(self, prompt: str, max_tokens: int = 256) -> AsyncIterator[InferenceChunk]:
-        if not self._verified or not self.alive or self._busy:
+        process = self._process
+        if not self._verified or not self.alive or self._stream_process is process:
             raise RuntimeError("分层引擎尚未就绪或正忙")
         if not prompt.strip() or type(max_tokens) is not int or not 1 <= max_tokens <= 2048:
             raise ValueError("无效的提问或生成长度")
-        self._busy = True
+        self._stream_process = process
         try:
             async for chunk in self._request(prompt, max_tokens):
-                if not self.alive:
+                if self._process is not process or not self.alive:
                     raise RuntimeError("推理中断")
                 yield chunk
         except BaseException:
-            await self.stop()
+            if self._process is process:
+                await self.stop()
             raise
         finally:
-            self._busy = False
+            if self._stream_process is process:
+                self._stream_process = None

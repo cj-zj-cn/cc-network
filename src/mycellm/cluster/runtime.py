@@ -8,6 +8,7 @@ import os
 import re
 import socket
 import subprocess
+from contextlib import ExitStack, asynccontextmanager, contextmanager
 from dataclasses import dataclass, replace
 from pathlib import Path
 
@@ -29,15 +30,51 @@ class GPU:
     total_bytes: int
 
 
+@contextmanager
+def read_lock(path: Path):
+    """On Windows, share only reads until the native loader has finished."""
+    if os.name != "nt":
+        yield  # portable metadata tests only, no native runtime
+        return
+    import _winapi
+
+    share_read = 1  # FILE_SHARE_READ, excluding write and delete/rename
+    handle = _winapi.CreateFile(
+        str(path), _winapi.GENERIC_READ, share_read, 0, _winapi.OPEN_EXISTING, 0, 0
+    )
+    try:
+        yield
+    finally:
+        _winapi.CloseHandle(handle)
+
+
+def _binaries(root: Path) -> list[Path]:
+    files = (p for p in root.iterdir() if p.suffix.lower() in {".dll", ".exe"})
+    return sorted(files, key=lambda p: p.name)
+
+
 def verify_runtime(root: Path) -> None:
     manifest = hashlib.sha256()
-    for path in sorted(root.iterdir(), key=lambda p: p.name):
-        if path.suffix.lower() in {".dll", ".exe"}:
-            manifest.update(path.name.encode())
-            with path.open("rb") as file:
-                manifest.update(hashlib.file_digest(file, "sha256").digest())
+    for path in _binaries(root):
+        manifest.update(path.name.encode())
+        with path.open("rb") as file:
+            manifest.update(hashlib.file_digest(file, "sha256").digest())
     if manifest.hexdigest() != _BINARIES:
         raise ValueError("运行库不匹配，请安装完整的 Windows Vulkan b13304")
+
+
+@asynccontextmanager
+async def _locked_runtime(root: Path):
+    with ExitStack() as locks:
+        paths = _binaries(root)
+        for path in paths:
+            if path.is_symlink():
+                raise ValueError("运行库不允许符号链接")
+            locks.enter_context(read_lock(path))
+        await asyncio.to_thread(verify_runtime, root)
+        if paths != _binaries(root):
+            raise ValueError("运行库已改变")
+        yield
 
 
 async def spawn(root: Path, exe: str, *args: str) -> asyncio.subprocess.Process:
@@ -96,14 +133,14 @@ def _cap_free(gpu: GPU) -> GPU:
 
 
 async def devices(root: Path, *endpoints: str) -> list[GPU]:
-    await asyncio.to_thread(verify_runtime, root)
-    args = ["--rpc", ",".join(endpoints)] if endpoints else []
-    child = await spawn(root, "llama-server.exe", *args, "--list-devices")
-    try:
-        async with asyncio.timeout(30):
-            output, _ = await child.communicate()
-    finally:
-        await terminate(child)
+    async with _locked_runtime(root):
+        args = ["--rpc", ",".join(endpoints)] if endpoints else []
+        child = await spawn(root, "llama-server.exe", *args, "--list-devices")
+        try:
+            async with asyncio.timeout(30):
+                output, _ = await child.communicate()
+        finally:
+            await terminate(child)
     if child.returncode:
         raise RuntimeError("无法检测 Vulkan 或 RPC 设备")
     result = []
@@ -140,6 +177,11 @@ class Native:
         return self._process is not None and self._process.returncode is None
 
     async def _launch(self, exe: str, *args: str) -> list[str]:
+        # A device probe may have taken seconds. Lock and reverify the actual launch.
+        async with _locked_runtime(self.root):
+            return await self._launch_locked(exe, *args)
+
+    async def _launch_locked(self, exe: str, *args: str) -> list[str]:
         with socket.socket() as sock:
             sock.bind((HOST, 0))
             self.port = sock.getsockname()[1]
@@ -198,11 +240,13 @@ class Native:
         if self._starting and self._starting is not asyncio.current_task():
             self._starting.cancel()
             await asyncio.gather(self._starting, return_exceptions=True)
-        if self._process:
-            await terminate(self._process)
-        if self._reader:
-            await asyncio.gather(self._reader, return_exceptions=True)
-        self._process = self._reader = None
+        process, reader = self._process, self._reader
+        if process:
+            await terminate(process)
+        if reader:
+            await asyncio.gather(reader, return_exceptions=True)
+        if self._process is process:
+            self._process = self._reader = None
 
 
 class Worker(Native):

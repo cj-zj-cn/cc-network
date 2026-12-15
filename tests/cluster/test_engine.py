@@ -1,5 +1,6 @@
 import hashlib
 import json
+import os
 import struct
 
 import pytest
@@ -162,3 +163,136 @@ async def test_terminal_usage():
     chunks = [c async for c in _decode(frames(None))]
     assert len(chunks) == 2 and chunks[0].text == "hi" and chunks[-1].finish_reason == "stop"
     assert chunks[-1].prompt_tokens == 4 and chunks[-1].completion_tokens == 1
+
+
+async def test_model_replaced_during_probe(tmp_path, monkeypatch):
+    from mycellm.cluster import engine
+
+    path = tmp_path / "model"
+    path.write_bytes(gguf())
+    model = inspect_model(path)
+    replacement = tmp_path / "replacement"
+    replacement.write_bytes(gguf()[:-1] + b"x")
+
+    async def swap(*args):
+        replacement.replace(path)
+        return [
+            engine.GPU("Vulkan0", "test", 1 << 30, 1 << 30),
+            engine.GPU("RPC0", "127.0.0.1:1234", 1 << 30, 1 << 30),
+        ]
+
+    async def unexpected_launch(*args):
+        pytest.fail("Loaded a model whose digest changed during the probe")
+
+    monkeypatch.setattr(engine, "devices", swap)
+    subject = Engine(tmp_path)
+    monkeypatch.setattr(subject, "_launch", unexpected_launch)
+    with pytest.raises((PermissionError, ValueError)):
+        await subject.start(model, [1234], [1, 1])
+    assert not subject.alive
+    path.write_bytes(gguf())  # locks were released on failure
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows sharing semantics")
+async def test_verified_runtime_locked_until_probe_exit(tmp_path, monkeypatch):
+    from mycellm.cluster import runtime
+
+    binary = tmp_path / "llama-server.exe"
+    binary.write_bytes(b"binary")
+    monkeypatch.setattr(
+        runtime,
+        "_BINARIES",
+        hashlib.sha256(
+            binary.name.encode() + hashlib.sha256(binary.read_bytes()).digest()
+        ).hexdigest(),
+    )
+
+    class Child:
+        returncode = 0
+
+        async def communicate(self):
+            with pytest.raises(PermissionError):
+                binary.write_bytes(b"tampered")
+            return b"", b""
+
+        async def wait(self):
+            with pytest.raises(PermissionError):
+                binary.unlink()
+
+    async def fake_spawn(*args):
+        return Child()
+
+    monkeypatch.setattr(runtime, "spawn", fake_spawn)
+    assert await runtime.devices(tmp_path) == []
+    binary.unlink()
+
+
+@pytest.mark.parametrize("close", [False, True])
+async def test_suspended_stream_cannot_touch_replacement(tmp_path, monkeypatch, close):
+    from mycellm.inference.base import InferenceChunk
+
+    subject = Engine(tmp_path)
+
+    class Child:
+        returncode = None
+
+        def kill(self):
+            self.returncode = 1
+
+        async def wait(self):
+            return self.returncode
+
+    async def start(*args):
+        subject._verified = True
+        subject._process = Child()
+
+    async def request(*args):
+        yield InferenceChunk("first")
+        yield InferenceChunk("buffered")
+
+    monkeypatch.setattr(subject, "_load", start)
+    monkeypatch.setattr(subject, "_request", request)
+    await subject.start(None, [123], [1, 1])
+    old = subject.stream("first")
+    assert (await anext(old)).text == "first"
+    await subject.stop()
+    await subject.start(None, [123], [1, 1])
+    replacement = subject.stream("second")
+    assert (await anext(replacement)).text == "first"
+    if close:
+        await old.aclose()
+    else:
+        with pytest.raises(RuntimeError):
+            await anext(old)
+    assert subject.alive
+    with pytest.raises(RuntimeError):
+        await anext(subject.stream("concurrent"))
+    await replacement.aclose()
+    await subject.stop()
+
+
+async def test_worker_rechecks_runtime_after_probe(tmp_path, monkeypatch):
+    from mycellm.cluster import runtime
+
+    binary = tmp_path / "ggml-rpc-server.exe"
+    binary.write_bytes(b"binary")
+    monkeypatch.setattr(
+        runtime,
+        "_BINARIES",
+        hashlib.sha256(
+            binary.name.encode() + hashlib.sha256(binary.read_bytes()).digest()
+        ).hexdigest(),
+    )
+
+    async def tamper_after_probe(root):
+        runtime.verify_runtime(root)
+        binary.write_bytes(b"tampered")
+        return runtime.GPU("Vulkan0", "test", 1 << 30, 1 << 30)
+
+    async def unexpected_launch(*args):
+        pytest.fail("Launched a replaced RPC executable")
+
+    monkeypatch.setattr(runtime, "probe", tamper_after_probe)
+    monkeypatch.setattr(runtime, "spawn", unexpected_launch)
+    with pytest.raises(ValueError, match="运行库"):
+        await runtime.Worker(tmp_path).start()
