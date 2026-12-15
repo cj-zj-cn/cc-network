@@ -187,6 +187,12 @@ class Shard(_Worker):
             raise ValueError("expected head or tail")
         super().__init__(exe, model, cut, side, gpu)
 
+    async def wait_closed(self) -> None:
+        """Wake the session when an otherwise idle worker exits."""
+        if self._proc is None:
+            raise RuntimeError("worker has not started")
+        await self._proc.wait()
+
     async def head(self, tokens: list[int]) -> bytes:
         if self.side != "head":
             raise ValueError("head worker required")

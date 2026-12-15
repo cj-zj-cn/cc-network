@@ -47,6 +47,23 @@ async def test_reject_corrupt_or_misplaced_worker(tmp_path, response):
         await shard.reset()
 
 
+async def test_wait_closed_detects_unexpected_idle_exit_and_normal_shutdown(tmp_path):
+    for unexpected in (True, False):
+        shard = worker(tmp_path, ready())
+        try:
+            await shard.start()
+            pending = asyncio.create_task(shard.wait_closed())
+            await asyncio.sleep(0)
+            assert not pending.done()
+            if unexpected:
+                shard._proc.kill()
+            else:
+                await shard.close()
+            await asyncio.wait_for(pending, 5)
+        finally:
+            await shard.close()
+
+
 async def test_close_stops_child_and_interrupts_decode(tmp_path):
     shard = worker(tmp_path, ready())
     await shard.start()
