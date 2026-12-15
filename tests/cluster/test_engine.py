@@ -1,0 +1,164 @@
+import hashlib
+import json
+import struct
+
+import pytest
+
+from mycellm.cluster.engine import Engine, _decode, inspect_model, verify_layers
+from mycellm.cluster.runtime import verify_runtime
+
+
+def evidence():
+    return [
+        f"load_tensors: layer {i:3} assigned to device {'Vulkan0' if i < 18 else 'RPC0'}, is_swa = 0"
+        for i in range(36)
+    ]
+
+
+def test_layer_evidence():
+    layers = verify_layers(evidence(), ["Vulkan0", "RPC0"], [18, 18])
+    assert sorted(layers) == list(range(36))
+    assert len(set(layers.values())) >= 2
+    assert layers[17] == 0 and layers[18] == 1
+
+
+def test_missing_layer():
+    with pytest.raises(ValueError):
+        verify_layers(evidence()[1:], ["Vulkan0", "RPC0"], [18, 18])
+
+
+@pytest.mark.parametrize("bad", [b"", b"GGUF", b"GGUF" + bytes([255]) * 36])
+def test_bad_gguf(tmp_path, bad):
+    path = tmp_path / "file.gguf"
+    path.write_bytes(bad)
+    with pytest.raises(ValueError):
+        inspect_model(path)
+
+
+def gguf():
+    def string(s):
+        return struct.pack("<Q", len(s)) + s.encode()
+
+    fields = {
+        "general.name": "tiny",
+        "general.architecture": "qwen2",
+        "general.file_type": 15,
+        "qwen2.context_length": 4096,
+        "qwen2.block_count": 2,
+        "qwen2.attention.head_count": 4,
+        "qwen2.attention.head_count_kv": 2,
+        "qwen2.embedding_length": 128,
+    }
+    header = struct.pack("<4sIQQ", b"GGUF", 3, 3, len(fields))
+    for k, v in fields.items():
+        header += string(k)
+        header += (
+            struct.pack("<II", 4, v) if isinstance(v, int) else struct.pack("<I", 8) + string(v)
+        )
+    for i, name in enumerate(("token_embd.weight", "blk.0.attn_q.weight", "blk.1.attn_q.weight")):
+        header += string(name) + struct.pack("<IQIQ", 1, 8, 0, i * 32)
+    return header + bytes(-len(header) % 32) + bytes(96)
+
+
+def test_model(tmp_path):
+    path = tmp_path / "model"
+    path.write_bytes(gguf())
+    model = inspect_model(path)
+    assert model.digest == hashlib.sha256(gguf()).hexdigest()
+    assert model.name == "tiny" and model.layers == 2 and model.context == 2048
+    assert model.quantization == "Q4_K_M"
+    assert model.capacity(0) == 0 and model.capacity(1 << 30) == 2
+
+
+@pytest.mark.parametrize(
+    "corrupt",
+    [
+        gguf()[:-1],
+        gguf().replace(b"blk.1", b"blk.2"),
+        gguf().replace(b"blk.1", b"blk.0"),
+        gguf()[:24] + struct.pack("<Q", 2**63),
+    ],
+)
+def test_bad_tensors(tmp_path, corrupt):
+    path = tmp_path / "invalid"
+    path.write_bytes(corrupt)
+    with pytest.raises(ValueError):
+        inspect_model(path)
+
+
+@pytest.mark.parametrize(
+    "logs",
+    [
+        evidence() + evidence()[:1],
+        [line.replace("RPC0", "CPU") for line in evidence()],
+        [line.replace("RPC0", "Vulkan0") for line in evidence()],
+        evidence() + ["load_tensors: layer 99 assigned to device RPC0, is_swa = 0"],
+    ],
+)
+def test_spoofed_layers(logs):
+    with pytest.raises(ValueError):
+        verify_layers(logs, ["Vulkan0", "RPC0"], [18, 18])
+
+
+def test_unverified_runtime(tmp_path):
+    (tmp_path / "llama-server.exe").write_bytes(b"invalid")
+    with pytest.raises(ValueError):
+        verify_runtime(tmp_path)
+
+
+@pytest.mark.parametrize(
+    ("peers", "counts"),
+    [
+        ([], [2]),
+        (["10.0.0.2:123"], [1, 1]),
+        ([0], [1, 1]),
+        ([1], [1, 0]),
+        ([1], [1, 2]),
+        ([1], [True, 1]),
+        ([1, 1], [1, 1, 1]),
+    ],
+)
+async def test_reject_plan_before_launch(tmp_path, peers, counts):
+    path = tmp_path / "gguf"
+    path.write_bytes(gguf())
+    engine = Engine(tmp_path)
+    with pytest.raises(ValueError):
+        await engine.start(inspect_model(path), peers, counts)
+    assert not engine.alive
+
+
+async def test_rehash_before_loading(tmp_path):
+    path = tmp_path / "gguf"
+    path.write_bytes(gguf())
+    model = inspect_model(path)
+    path.write_bytes(gguf()[:-1] + b"a")
+    with pytest.raises(ValueError, match="摘要"):
+        await Engine(tmp_path).start(model, [1234], [1, 1])
+
+
+async def frames(skip):
+    packets = [
+        {"choices": [{"delta": {"content": "hi"}}]},
+        {"choices": [{"finish_reason": "stop"}]},
+        {"choices": [], "usage": {"prompt_tokens": 4, "completion_tokens": 1}},
+    ]
+    for index, packet in enumerate(packets):
+        if skip != index:
+            yield "data: " + json.dumps(packet)
+    if skip != 3:
+        yield "data: [DONE]"
+
+
+@pytest.mark.parametrize("skip", [1, 2, 3])
+async def test_partial_answer_no_terminal_chunk(skip):
+    chunks = []
+    with pytest.raises(RuntimeError):
+        async for chunk in _decode(frames(skip)):
+            chunks.append(chunk)
+    assert len(chunks) == 1 and chunks[0].text == "hi" and not chunks[0].finish_reason
+
+
+async def test_terminal_usage():
+    chunks = [c async for c in _decode(frames(None))]
+    assert len(chunks) == 2 and chunks[0].text == "hi" and chunks[-1].finish_reason == "stop"
+    assert chunks[-1].prompt_tokens == 4 and chunks[-1].completion_tokens == 1
