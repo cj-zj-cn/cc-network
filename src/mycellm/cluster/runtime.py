@@ -98,7 +98,14 @@ async def _prepare(root: Path, resources: ExitStack) -> Path:
     try:
         return await asyncio.shield(task)
     except asyncio.CancelledError:
-        await asyncio.gather(task, return_exceptions=True)
+        # Concurrent stop() calls can cancel this wait again. Keep the same
+        # join alive until the copying thread has registered its last cleanup.
+        joined = asyncio.gather(task, return_exceptions=True)
+        while not joined.done():
+            try:
+                await asyncio.shield(joined)
+            except asyncio.CancelledError:
+                continue
         raise
 
 

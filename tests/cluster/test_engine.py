@@ -385,3 +385,44 @@ async def test_cancel_startup_waits_for_child_before_releasing_files(tmp_path, m
         await task
     assert stage and not stage.exists()
     assert not worker.alive
+
+
+async def test_repeated_cancellation_joins_staging_before_closing_resources(tmp_path, monkeypatch):
+    import asyncio
+    import threading
+    from contextlib import ExitStack
+
+    from mycellm.cluster import runtime
+
+    loop = asyncio.get_running_loop()
+    entered = asyncio.Event()
+    registered = asyncio.Event()
+    release = threading.Event()
+    cleanup = []
+
+    def paused_stage(root, resources):
+        loop.call_soon_threadsafe(entered.set)
+        assert release.wait(5)
+        resources.callback(cleanup.append, "stage")
+        loop.call_soon_threadsafe(registered.set)
+        return root
+
+    async def prepare():
+        with ExitStack() as resources:
+            resources.callback(cleanup.append, "owner")
+            await runtime._prepare(tmp_path, resources)
+
+    monkeypatch.setattr(runtime, "_stage_runtime", paused_stage)
+    task = asyncio.create_task(prepare())
+    await asyncio.wait_for(entered.wait(), 5)
+    try:
+        task.cancel()
+        await asyncio.sleep(0)
+        task.cancel()
+        await asyncio.wait({task}, timeout=0.05)
+    finally:
+        release.set()
+    await asyncio.wait_for(registered.wait(), 5)
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert cleanup == ["stage", "owner"]
