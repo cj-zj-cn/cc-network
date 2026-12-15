@@ -107,6 +107,9 @@ class Session:
         self.earned = self.credit = 0
         self._claim = ExitStack()
         self._lock = asyncio.Lock()
+        self._starting: asyncio.Task | None = None
+        self._stopping = asyncio.Lock()
+        self._generation = 0
         self._active: Engine | Worker | None = None
         self._operation = None
         self._watcher = None
@@ -131,20 +134,7 @@ class Session:
                 self.emit(event, data)
 
     async def create(self, ip: str, port: int = 0) -> int:
-        if self.connected or self._directory or self.saved:
-            raise RuntimeError("请先退出已加入的小组")
-        identity = token_hex(16)
-        directory = Directory(self.profile / identity)
-        try:
-            port = await directory.room.start(ip, port)
-            self._directory = directory
-            await self.member.join(directory.room.invite())
-            self._host.write_text(json.dumps([ip, port, identity]), encoding="utf8")
-            self.connected = True
-            return port
-        except BaseException:
-            await self.stop()
-            raise
+        return await self._connect("create", ip=ip, port=port)
 
     def invite(self) -> str:
         if not self.room or not self.connected:
@@ -157,28 +147,51 @@ class Session:
         await self.room.revoke(identity)
 
     async def resume(self):
-        if self.connected or self._directory:
-            raise RuntimeError("已加入小组")
-        if self._cleanup:
-            await self._cleanup
+        await self._connect("resume")
+
+    async def join(self, invite: str):
+        await self._connect("join", invite=invite)
+
+    async def _connect(self, action, **options):
+        if self.connected or self._directory or self._starting or self._stopping.locked():
+            raise RuntimeError("已连接或正在切换小组")
+        if action != "resume" and self.saved:
+            raise RuntimeError("请先退出已加入的小组")
+        self._starting = asyncio.create_task(self._open(action, **options))
         try:
+            return await self._starting
+        except BaseException:
+            if not self._stopping.locked():
+                async with self._stopping:
+                    await self._close()
+            raise
+        finally:
+            self._starting = None
+
+    async def _open(self, action, *, ip=None, port=None, invite=None):
+        if self._cleanup:
+            await asyncio.shield(self._cleanup)
+        if action == "create":
+            identity = token_hex(16)
+            self._directory = Directory(self.profile / identity)
+            port = await self.room.start(ip, port)
+            await self.member.join(self.room.invite())
+            self._host.write_text(json.dumps([ip, port, identity]), encoding="utf8")
+        elif action == "resume":
             if self._host.exists():
                 ip, port, identity = json.loads(self._host.read_text(encoding="utf8"))
                 self._directory = Directory(self.profile / identity)
                 await self.room.start(ip, port)
             await self.member.resume()
-            self.connected = True
-        except BaseException:
-            await self.stop()
-            raise
-
-    async def join(self, invite: str):
-        if self.connected or self._directory or self.saved:
-            raise RuntimeError("请先退出已加入的小组")
-        await self.member.join(invite)
+        else:
+            await self.member.join(invite)
+        if self._stopping.locked():
+            raise ConnectionError("小组已停止")
         self.connected = True
+        return port
 
     def _disconnected(self):
+        self._generation += 1
         self.connected = False
         if self._answer and not self._answer.done():
             self._answer.set_result(dict(order=self._order))
@@ -191,6 +204,27 @@ class Session:
 
     async def stop(self):
         """Stop local sharing and the hosted directory. Keep credentials for resume()."""
+        await self._shutdown(forget=False)
+
+    async def forget(self):
+        """Leave the group, also revoking this member if connected."""
+        await self._shutdown(forget=True)
+
+    async def _shutdown(self, *, forget):
+        async with self._stopping:
+            self._generation += 1
+            if self._starting:
+                self._starting.cancel()
+                await asyncio.gather(self._starting, return_exceptions=True)
+            if forget and self.connected:
+                with suppress(OSError, RuntimeError):
+                    await self.member.request("leave", {}, timeout=5)
+            await self._close()
+            if forget:
+                await self.member.forget()
+                self._host.unlink(missing_ok=True)
+
+    async def _close(self):
         await self.member.stop()
         if self._directory:
             await self._directory.stop()
@@ -199,15 +233,6 @@ class Session:
             await self._cleanup
         await self._reset()
         self.connected = False
-
-    async def forget(self):
-        """Leave the group, also revoking this member if connected."""
-        if self.connected:
-            with suppress(OSError, RuntimeError):
-                await self.member.request("leave", {}, timeout=5)
-        await self.stop()
-        await self.member.forget()
-        self._host.unlink(missing_ok=True)
 
     def set_region(self, value: Region):
         """Use whole degrees only. Changes to a pledge apply on the next registration."""
@@ -240,6 +265,7 @@ class Session:
         return entries
 
     async def publish(self, model: Model, limit: int | None = None) -> Key:
+        consent = self._consent()
         if await asyncio.to_thread(inspect_model, model.path) != model:
             raise ValueError("模型文件已改变")
         key = Key(model.digest, model.quantization, model.context, model.layers)
@@ -249,16 +275,21 @@ class Session:
             overhead_bytes=model.overhead_bytes,
             layer_bytes=max(model.layer_bytes),
         )
-        await self._pledge(key, limit, model, metadata)
+        await self._pledge(key, limit, model, metadata, consent)
         return key
 
     async def contribute(self, key: Key, limit: int | None = None):
-        await self._pledge(key, limit, None, None)
+        await self._pledge(key, limit, None, None, self._consent())
 
-    async def _pledge(self, key, limit, model, metadata):
+    def _consent(self):
+        if self.key or not self.connected or self._stopping.locked():
+            raise RuntimeError("请先连接小组并停止其他共享")
+        return self.id, self._generation
+
+    async def _pledge(self, key, limit, model, metadata, consent):
         async with self._lock:
-            if self.key or not self.connected:
-                raise RuntimeError("请先连接小组并停止其他共享")
+            if self._consent() != consent:
+                raise RuntimeError("共享请求已取消")
             if not await self.probe():
                 raise RuntimeError("请检查 Vulkan 运行库和显卡")
             if model:
@@ -275,6 +306,8 @@ class Session:
             data = dict(key=asdict(key), capacity=capacity, region=region(self.region))
             if metadata:
                 data["model"] = metadata
+            if self._consent() != consent:
+                raise RuntimeError("共享请求已取消")
             self._claim.enter_context(self._slot())
             self.key, self.capacity, self.model = key, capacity, model
             try:
@@ -287,6 +320,7 @@ class Session:
             self._emit("offered", capacity=capacity)
 
     async def withdraw(self):
+        self._generation += 1
         async with self._lock:
             try:
                 if self.connected:

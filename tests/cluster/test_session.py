@@ -324,3 +324,92 @@ async def test_unknown_usage_and_failed_challenge(group, model, monkeypatch):
     answer = await e.chat(key, "hello")
     assert not answer.complete and not answer.shares
     assert not a._directory.trial.orders
+
+
+async def test_stop_during_start(tmp_path, monkeypatch):
+    from mycellm.cluster.transport import Room
+
+    started = asyncio.Event()
+    release = asyncio.Event()
+    rooms = []
+    start = Room.start
+
+    async def hold_open(room, ip, port):
+        result = await start(room, ip, port)
+        rooms.append(room)
+        started.set()
+        await release.wait()
+        return result
+
+    monkeypatch.setattr(Room, "start", hold_open)
+    s = session.Session(tmp_path, tmp_path)
+    task = asyncio.create_task(s.create("127.0.0.1"))
+    try:
+        await asyncio.wait_for(started.wait(), 3)
+        await asyncio.wait_for(s.stop(), 3)
+        assert task.done()
+        assert s.room is None and not s.connected
+        with pytest.raises(ConnectionError):
+            rooms[0].invite()
+    finally:
+        release.set()
+        await asyncio.gather(task, return_exceptions=True)
+        await s.stop()
+        for room in rooms:
+            await room.stop()
+
+
+@pytest.mark.parametrize("switch", [False, True])
+async def test_publish_during_inspection(group, model, monkeypatch, switch):
+    from threading import Event
+
+    _, b, _, _, _ = group
+    started = asyncio.Event()
+    release = Event()
+    loop = asyncio.get_running_loop()
+
+    def inspect(path):
+        loop.call_soon_threadsafe(started.set)
+        assert release.wait(5)
+        return model
+
+    monkeypatch.setattr(session, "inspect_model", inspect)
+    pending = asyncio.create_task(b.publish(model))
+    try:
+        await asyncio.wait_for(started.wait(), 2)
+        if switch:
+            await b.forget()
+            await b.create("127.0.0.1")
+        else:
+            await b.withdraw()
+    finally:
+        release.set()
+    with pytest.raises(RuntimeError):
+        await pending
+    assert b.key is None and not await b.lobby()
+
+
+@pytest.mark.parametrize("action", ["join", "resume"])
+async def test_stop_during_login(group, monkeypatch, action):
+    a, b, *_ = group
+    if action == "join":
+        await b.forget()
+    else:
+        await b.stop()
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def pending(*args):
+        started.set()
+        await release.wait()
+
+    monkeypatch.setattr(b.member, action, pending)
+    task = asyncio.create_task(b.join(a.invite()) if action == "join" else b.resume())
+    try:
+        await asyncio.wait_for(started.wait(), 2)
+        await asyncio.wait_for(b.stop(), 2)
+        assert task.cancelled()
+        assert not b.connected
+    finally:
+        release.set()
+        await asyncio.gather(task, return_exceptions=True)
