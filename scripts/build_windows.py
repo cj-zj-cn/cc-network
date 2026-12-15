@@ -4,12 +4,36 @@ import argparse
 import hashlib
 from pathlib import Path
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
 import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
+DOCUMENTS = ("LICENSE", "NOTICE", "WINDOWS.md")
+
+
+def check_output(folder: Path, files, directories=()):
+    """Allow repeat builds only over ordinary files this build will replace."""
+
+    def check(path, info, is_dir):
+        linked = getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+        ordinary = (
+            stat.S_ISDIR(info.st_mode)
+            if is_dir
+            else (path.name in files and stat.S_ISREG(info.st_mode) and info.st_nlink == 1)
+        )
+        if linked or not ordinary:
+            raise ValueError(f"Unexpected entry: {path}. Use a clean distribution directory.")
+
+    try:
+        info = folder.lstat()
+    except FileNotFoundError:
+        return
+    check(folder, info, True)
+    for path in folder.iterdir():
+        check(path, path.lstat(), path.name in directories)
 
 
 def bundle_runtime(archive: Path, dist: Path):
@@ -22,6 +46,7 @@ def bundle_runtime(archive: Path, dist: Path):
             raise ValueError("Invalid llama.cpp b13304 ZIP SHA-256")
         target = dist / "runtime"
         with zipfile.ZipFile(source) as package:
+            check_output(target, {*package.namelist(), "llama-b13304-LICENSE.txt"})
             package.extractall(target)
     verify_runtime(target)
     if not (target / "LICENSE-LLVM-OpenMP").is_file():
@@ -36,17 +61,17 @@ def bundle_split(worker: Path, dist: Path) -> Path:
     pinned = dist / "runtime"
     runtime.verify_runtime(pinned)
     target = dist / "split"
-    target.mkdir(exist_ok=True)
-    sources = [pinned / name for name in ("ggml.dll", "ggml-base.dll", "ggml-vulkan.dll", "libomp.dll")]
+    sources = [
+        pinned / name for name in ("ggml.dll", "ggml-base.dll", "ggml-vulkan.dll", "libomp.dll")
+    ]
     sources.extend(pinned.glob("ggml-cpu-*.dll"))
-    allowed = {file.name for file in sources} | {split_runtime.EXE}
-    if target.is_symlink() or any(
-        file.is_symlink() or file.name not in allowed for file in runtime._binaries(target)
-    ):
-        raise ValueError("Unexpected binary in split output. Use a clean distribution directory.")
+    sources.extend((pinned / "LICENSE-LLVM-OpenMP", ROOT / "llama-b13304-LICENSE.txt"))
+    allowed = {file.name for file in sources} | {split_runtime.EXE, split_runtime.MANIFEST}
+    check_output(target, allowed)
     if not worker.is_file() or worker.is_symlink() or worker.stat().st_size == 0:
         raise ValueError("A locally compiled cc-split.exe is required.")
-    for file in (*sources, pinned / "LICENSE-LLVM-OpenMP", ROOT / "llama-b13304-LICENSE.txt"):
+    target.mkdir(exist_ok=True)
+    for file in sources:
         shutil.copy2(file, target / file.name)
     shutil.copy2(worker, target / split_runtime.EXE)
     manifest = target / split_runtime.MANIFEST
@@ -64,6 +89,10 @@ def main():
     if args.split_worker and not args.runtime_zip:
         parser.error("--split-worker requires --runtime-zip")
     dist = ROOT / "dist"
+    directories = {"runtime"} if args.runtime_zip else set()
+    if args.split_worker:
+        directories.add("split")
+    check_output(dist, {"CC-Network.exe", *DOCUMENTS}, directories)
     extras = []
     if args.runtime_zip:
         sys.path.insert(0, str(ROOT / "src"))
@@ -81,7 +110,7 @@ def main():
             "--exclude-module", "pytest", "--exclude-module", "PIL",
             *extras, "src/mycellm/cc_windows.py",
         ], cwd=ROOT, check=True)
-    for name in ("LICENSE", "NOTICE", "WINDOWS.md"):
+    for name in DOCUMENTS:
         shutil.copy2(ROOT / name, dist)
 
 

@@ -2,6 +2,9 @@
 
 import hashlib
 import runpy
+import subprocess
+import sys
+import zipfile
 from pathlib import Path
 
 import pytest
@@ -68,3 +71,72 @@ def test_bundle_worker_refuses_extra_plugin_or_modified_dll(bundle):
     (dist / "runtime" / "ggml-vulkan.dll").write_bytes(b"unexpected")
     with pytest.raises(ValueError):
         build["bundle_split"](worker, dist)
+
+
+@pytest.fixture
+def package(tmp_path, bundle, monkeypatch):
+    dist, worker = bundle
+    archive = tmp_path / "runtime.zip"
+    with zipfile.ZipFile(archive, "w") as package:
+        for file in (dist / "runtime").iterdir():
+            package.write(file, file.name)
+    monkeypatch.setattr(runtime, "RUNTIME_SHA256", hashlib.sha256(archive.read_bytes()).hexdigest())
+    root = tmp_path / "checkout"
+    root.mkdir()
+    for name in ("LICENSE", "NOTICE", "WINDOWS.md", "llama-b13304-LICENSE.txt"):
+        (root / name).write_text(name)
+    monkeypatch.setitem(build["main"].__globals__, "ROOT", root)
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr(sys, "path", sys.path.copy())
+
+    def freeze(args, *, cwd, check):
+        output = cwd / "dist"
+        output.mkdir(exist_ok=True)
+        (output / "CC-Network.exe").write_bytes(b"desktop")
+
+    monkeypatch.setattr(subprocess, "run", freeze)
+
+    def run(mode):
+        args = ["build_windows.py"]
+        if mode != "desktop":
+            args.extend(["--runtime-zip", str(archive)])
+        if mode == "split":
+            args.extend(["--split-worker", str(worker)])
+        monkeypatch.setattr(sys, "argv", args)
+        build["main"]()
+        return root / "dist"
+
+    return run
+
+
+@pytest.mark.parametrize(
+    "mode,extra",
+    [
+        ("desktop", "Models/private.gguf"),
+        ("desktop", "runtime/old.dll"),
+        ("runtime", "split/old.exe"),
+        ("runtime", "runtime/profile.json"),
+        ("split", "split/device.dpapi"),
+        ("split", "keys.txt"),
+    ],
+)
+def test_repeat_build_refuses_unrelated_files_without_removing_them(package, mode, extra):
+    dist = package(mode)
+    package(mode)
+    path = dist / extra
+    path.parent.mkdir(exist_ok=True)
+    path.write_bytes(b"private")
+    with pytest.raises(ValueError, match="clean"):
+        package(mode)
+    assert path.read_bytes() == b"private"
+
+
+def test_build_does_not_overwrite_user_file_linked_into_dist(package, tmp_path):
+    dist = package("desktop")
+    private = tmp_path / "personal.txt"
+    private.write_text("private")
+    (dist / "NOTICE").unlink()
+    (dist / "NOTICE").hardlink_to(private)
+    with pytest.raises(ValueError, match="clean"):
+        package("desktop")
+    assert private.read_text() == "private"
