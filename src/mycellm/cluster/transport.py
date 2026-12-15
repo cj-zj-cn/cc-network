@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import logging
 import math
 import secrets
 import ssl
@@ -50,6 +51,15 @@ def _digest(token):
     return hashlib.sha256(name(token).encode()).hexdigest()
 
 
+def _notify_disconnect(callback, *args):
+    if callback is not None:
+        try:
+            callback(*args)
+        except (Exception, asyncio.CancelledError):
+            # Exception text may contain private application data.
+            logging.getLogger(__name__).error("小组断开连接回调失败")
+
+
 class _Job:
     """One leader, one or more workers. Earliest grant expiry ends the job."""
 
@@ -82,9 +92,19 @@ class _Job:
 class _Jobs:
     def __init__(self):
         self._jobs = {}
+        self._cancelled = set()
+
+    def _release(self, job):
+        # An assignment handler may still be awaiting worker startup.
+        self._cancelled.add(name(job))
+        if grant := self._jobs.pop(job, None):
+            grant.cancel()
+            return grant
 
     def _grant(self, job, leader, owner, ttl):
-        grant = self._jobs.get(name(job)) or _Job(name(leader))
+        if name(job) in self._cancelled:
+            raise ConnectionError("计算授权已结束")
+        grant = self._jobs.get(job) or _Job(name(leader))
         if grant.leader != leader:
             raise ValueError("发起人不符")
         grant.add(name(owner), ttl, self.cancel, job)
@@ -155,6 +175,7 @@ class Room(_Jobs):
             json.loads(self._members.read_text(encoding="utf8")) if self._members.exists() else {}
         )
         tasks = self._tasks = Tasks()
+        self._cancelled.clear()
         self._server = await asyncio.start_server(
             lambda r, w: tasks.spawn(self._accept(r, w), w),
             ip,
@@ -177,13 +198,14 @@ class Room(_Jobs):
 
     async def revoke(self, identity):
         peer = self._peers.get(identity)
-        if peer:
-            self._drop(peer)
-        if identity in self._credentials:
-            del self._credentials[identity]
-            _save(self._members, self._credentials)
-        if peer:
-            await close(peer.writer)
+        try:
+            if identity in self._credentials:
+                del self._credentials[identity]
+                _save(self._members, self._credentials)
+        finally:
+            if peer:
+                self._drop(peer)
+                await close(peer.writer)
 
     def _drop(self, peer):
         if self._peers.get(peer.id) is not peer:
@@ -194,8 +216,7 @@ class Room(_Jobs):
         for job, grant in list(self._jobs.items()):
             if peer.id == grant.leader or peer.id in grant.owners:
                 self.cancel(job)
-        if self.on_disconnect:
-            self.on_disconnect(peer.id)
+        _notify_disconnect(self.on_disconnect, peer.id)
 
     async def stop(self):
         if not self._server:
@@ -220,8 +241,7 @@ class Room(_Jobs):
         self._grant(job, leader, owner, ttl)
 
     def cancel(self, job):
-        if grant := self._jobs.pop(job, None):
-            grant.cancel()
+        if grant := self._release(job):
             for identity in grant.owners | {grant.leader}:
                 if peer := self._peers.get(identity):
                     with suppress(ConnectionError):
@@ -407,6 +427,7 @@ class Member(_Jobs):
             await close(writer)
             raise
         self._endpoint, self._writer = endpoint, writer
+        self._cancelled.clear()
         self._events = asyncio.Queue(256)
         self._reader_task = asyncio.create_task(self._control(reader, writer))
 
@@ -462,12 +483,11 @@ class Member(_Jobs):
                 if not pending.done():
                     pending.set_exception(ConnectionError("小组连接已断开"))
             self._pending.clear()
-            tasks = [self._release(job) for job in list(self._jobs)]
+            tasks = [self._release(job).tasks for job in list(self._jobs)]
             await asyncio.gather(events, *(group.wait() for group in tasks), return_exceptions=True)
             await close(writer)
             self._writer = None
-            if self.on_disconnect:
-                self.on_disconnect()
+            _notify_disconnect(self.on_disconnect)
 
     async def _dispatch(self):
         while True:
@@ -492,13 +512,9 @@ class Member(_Jobs):
         self._path.unlink(missing_ok=True)
         self.id = None
 
-    def _release(self, job):
-        if grant := self._jobs.pop(job, None):
-            grant.cancel()
-            return grant.tasks
-
     def cancel(self, job):
-        if self._release(job):
+        if job not in self._cancelled:
+            self._release(job)
             with suppress(ConnectionError):
                 send(self._connected(), "cancel", job=job)
 

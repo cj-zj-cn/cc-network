@@ -294,9 +294,70 @@ async def test_leader_cancel_stops_active_lease(room, pair, worker):
     # Same control channel. The directory processes cancel before this request.
     with pytest.raises(RuntimeError):
         await leader.request("barrier", {})
-    port = await leader.listen("job", owner.id, 60)
-    with pytest.raises((asyncio.IncompleteReadError, ConnectionError)):
-        await exchange(port)
+    with pytest.raises(ConnectionError):
+        await leader.listen("job", owner.id, 60)
+    with pytest.raises(ConnectionError):
+        room.authorize("job", leader.id, owner.id, 60)
+
+
+@pytest.mark.parametrize("side", ["leader", "owner"])
+async def test_cancel_before_assignment_finishes(room, pair, worker, side):
+    leader, owner = pair
+    client = leader if side == "leader" else owner
+    started, resume, finished = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    rejected = []
+
+    async def assign(event, payload):
+        started.set()
+        await resume.wait()
+        try:
+            if client == leader:
+                await leader.listen("delayed", owner.id, 60)
+            else:
+                owner.allow("delayed", leader.id, worker, 60)
+        except ConnectionError:
+            rejected.append(side)
+        finished.set()
+
+    client.on_event = assign
+    room.authorize("delayed", leader.id, owner.id, 60)
+    await room.push(client.id, "assign", {})
+    await asyncio.wait_for(started.wait(), 2)
+    room.cancel("delayed")
+    # Wait for the control reader to process the cancellation before unblocking the handler.
+    with pytest.raises(RuntimeError):
+        await client.request("barrier", {})
+    resume.set()
+    await asyncio.wait_for(finished.wait(), 2)
+    assert not client.listeners
+    assert "delayed" not in client._jobs
+    assert rejected == [side]
+
+
+async def test_raising_disconnect_cannot_interrupt_revoke_or_stop(room, pair, tmp_path, caplog):
+    lost = []
+
+    def broken(identity):
+        lost.append(identity)
+        raise RuntimeError("unsafe callback details")
+
+    a, b = pair
+    c = Member(tmp_path / "c")
+    await c.join(room.invite())
+    room.on_disconnect = broken
+    await room.revoke(a.id)
+    assert a.id not in room.members
+    await a.stop()
+    with pytest.raises(PermissionError):
+        await a.resume()
+    await room.stop()
+    assert not room.roster
+    assert sorted(lost) == sorted([a.id, b.id, c.id])
+    assert len([r for r in caplog.records if r.name == transport.__name__]) == 3
+    assert "unsafe callback details" not in caplog.text
+    await room.start(room.ip, room.port)
+    with pytest.raises(PermissionError):
+        await a.resume()
 
 
 async def test_stop_during_login(room, tmp_path, monkeypatch):
