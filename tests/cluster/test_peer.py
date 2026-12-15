@@ -84,6 +84,40 @@ async def test_peer_direct(cleanup, bind, caplog):
         await other.send(b"no resume")
 
 
+async def test_peer_last_available_slot_authenticates_distinct_keys(cleanup, monkeypatch):
+    import hashlib
+
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+    keys = [Ed25519PrivateKey.generate() for _ in range(2)]
+    pins = [hashlib.sha256(key.public_key().public_bytes_raw()).hexdigest() for key in keys]
+    monkeypatch.setattr(peer, "device_key", iter(keys).__next__)
+    owner = await cleanup(host("127.0.0.1"))
+    owner._endpoint.server.capacity = 1
+    b = await cleanup(join(owner.invite, allow_lan=True))
+    a = await cleanup(owner.accept())
+    assert pins[0] == a.local_fingerprint == b.peer_fingerprint
+    assert pins[1] == b.local_fingerprint == a.peer_fingerprint
+
+
+async def test_peer_accept_fails_if_final_ack_cannot_be_sent(cleanup, monkeypatch):
+    from mycellm.cluster.peer_wire import Channel
+
+    send = Channel.write
+
+    def fail_ack(self, data):
+        if data == b"+":
+            raise ConnectionError("lost final ACK")
+        send(self, data)
+
+    owner = await cleanup(host("127.0.0.1"))
+    monkeypatch.setattr(Channel, "write", fail_ack)
+    with pytest.raises(ConnectionError):
+        await join(owner.invite, allow_lan=True)
+    with pytest.raises(ConnectionError):
+        await asyncio.wait_for(owner.accept(), 1)
+
+
 async def test_peer_pin_ticket_expiry_and_single_use(cleanup, monkeypatch):
     owner = await cleanup(host("127.0.0.1"))
     code = peer._Invite.parse(owner.invite)

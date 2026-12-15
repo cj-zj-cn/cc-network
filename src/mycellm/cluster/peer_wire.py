@@ -13,9 +13,11 @@ from time import monotonic
 
 from aioquic.asyncio import QuicConnectionProtocol
 from aioquic.asyncio.server import QuicServer
+from aioquic.buffer import Buffer
 from aioquic.quic import events
 from aioquic.quic.configuration import QuicConfiguration
 from aioquic.quic.connection import QuicConnection
+from aioquic.quic.packet import pull_quic_header
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
 from .peer_identity import certificate
@@ -303,6 +305,15 @@ class Server(QuicServer):
         if not data or len(data) > 1500:
             return
         if data[0] & 0x80:
+            try:
+                header = pull_quic_header(
+                    Buffer(data=data), host_cid_length=self._configuration.connection_id_length
+                )
+            except ValueError:
+                return
+            # An already admitted handshake must finish even at capacity.
+            if header.destination_cid in self._protocols:
+                return super().datagram_received(data, addr[:2])
             second = int(monotonic())
             if self._second != second:
                 self._second, self._attempts = second, 0

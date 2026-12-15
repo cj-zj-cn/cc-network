@@ -302,8 +302,14 @@ class Host:
                 )
                 self._expiry.cancel()
                 self._secret = b""
-                channel.write(b"+")
-                self._ready.set()
+                try:
+                    channel.write(b"+")
+                except (OSError, ValueError, RuntimeError):
+                    self._endpoint.stop()
+                    raise
+                finally:
+                    # Once the invite is consumed its expiry cannot wake accept().
+                    self._ready.set()
         except (OSError, ValueError, RuntimeError, InvalidSignature):
             channel.close()
 
