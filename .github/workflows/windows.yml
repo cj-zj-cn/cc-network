@@ -24,15 +24,21 @@ jobs:
         env:
           PYTHONUTF8: '1'
           NO_PROXY: 'localhost,127.0.0.1,::1'
-      - run: python scripts/build_windows.py
+      - name: Build with pinned llama.cpp Vulkan runtime
+        shell: pwsh
+        run: |
+          $archive = Join-Path $env:RUNNER_TEMP 'runtime.zip'
+          $url = python -c "from mycellm.cluster.runtime import RUNTIME_URL; print(RUNTIME_URL)"
+          Invoke-WebRequest -Uri $url -OutFile $archive
+          python scripts/build_windows.py --runtime-zip $archive
       - name: Verify desktop and disposable CC ledger
         shell: pwsh
         run: |
           $test = Start-Process -FilePath dist\CC-Network.exe -WindowStyle Hidden -ArgumentList '--check','smoke.json' -PassThru -Wait
           if ($test.ExitCode -ne 0) { throw 'Desktop check failed' }
           $data = Get-Content -Raw smoke.json | ConvertFrom-Json
-          if ($data.window -ne 'ok' -or ($data.ledger -join ',') -ne '6000000000,4000000000,2000000000') { throw 'Unexpected result' }
-          Copy-Item -LiteralPath LICENSE,NOTICE,WINDOWS.md -Destination dist
+          if ($data.window -ne 'ok' -or $data.lobby -ne 'ok' -or ($data.ledger -join ',') -ne '6000000000,4000000000,2000000000') { throw 'Unexpected result' }
+          python -c "from pathlib import Path; from mycellm.cluster.runtime import verify_runtime; verify_runtime(Path('dist/runtime'))"
       - uses: actions/upload-artifact@v4
         with:
           name: CC-Network-Windows-x64

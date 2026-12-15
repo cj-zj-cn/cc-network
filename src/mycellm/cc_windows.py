@@ -1,4 +1,4 @@
-"""CC Network desktop pilot. Local inference and disposable billing checks only."""
+"""CC Network desktop pilot. Private group lobby and local inference."""
 from __future__ import annotations
 
 import argparse
@@ -223,13 +223,18 @@ def main():
     parser.add_argument("--check", type=Path, help="Write a new local diagnostics JSON file and exit")
     parser.add_argument("--model", help="Optional installed model for a real arithmetic check")
     args = parser.parse_args()
+    from mycellm.cluster.desktop import Lobby
+
     root = tk.Tk()
+    Lobby(root)
     if args.check:
         root.withdraw()
-        Window(root)
+        local = tk.Toplevel(root)
+        local.withdraw()
+        Window(local)
         root.update_idletasks()
         root.destroy()
-        result = {"ledger": check_ledger(), "window": "ok"}
+        result = {"ledger": check_ledger(), "window": "ok", "lobby": "ok"}
         if args.model:
             parts = []
             result["usage"] = asyncio.run(ask(args.model, "Return only the number 17 + 25.", parts.append))
@@ -237,8 +242,6 @@ def main():
         with args.check.open("x", encoding="utf-8") as report:
             json.dump(result, report, ensure_ascii=False)
         return
-    window = Window(root)
-    window.load()
     root.mainloop()
 
 

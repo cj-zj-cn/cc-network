@@ -1,8 +1,10 @@
-# CC Network · Windows 本机体验
+# CC Network · Windows 模型大厅
 
 **[Windows 中文使用说明](WINDOWS.md)** · [CC Inference 主项目](https://github.com/cj-zj-cn/cc-inference)
 
-便携版解压后双击 `CC-Network.exe`。源码用户可双击 `Start-CC.cmd`。桌面版可以用本机 Ollama 进行中文问答，也能离线验证 CC 预留、退款和防重复结算。桌面版不加入公共网络，不会发行或扣除真实 CC。
+解压完整的 Windows x64 便携包，双击 `CC-Network.exe`。源码用户可双击 `Start-CC.cmd`。在可信小组中，用单文件 GGUF 发起组队、贡献显卡承担连续层段，或直接选择已就绪的模型提问。右上角保留本机 Ollama 问答和独立账本自检。所有贡献仅作试算，无真实 CC 收付。
+
+**仅限成员互相信任、无敏感数据的隔离私网。** 请阅读 [RPC 风险说明](https://github.com/ggml-org/llama.cpp/blob/master/tools/rpc/README.md)。程序不会自动加入小组或共享显卡。目前已做单机单卡多进程回环实验和调度模拟，跨物理机验收仍待完成。[操作和复现步骤](WINDOWS.md)
 
 本分支基于 [mycellm v0.8.0](https://github.com/mycellm/mycellm/tree/2465f52c86e91b9237ce9fb3a27b8691e82ceab6)，增加原生 Windows 兼容、中文桌面入口和独立 CC 测试账本，修复跟踪节点的交易原子性和去重问题。保留 [Apache 2.0](LICENSE) 与 [NOTICE](NOTICE)。
 
