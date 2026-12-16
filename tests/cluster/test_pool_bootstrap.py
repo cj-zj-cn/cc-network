@@ -318,3 +318,42 @@ async def test_offline_cached_key_can_move_without_accepting_replacement_pin(off
     (cache,) = tmp_path.rglob("*.json")
     rows = json.loads(cache.read_bytes())
     assert [(row["ip"], row["sha256"]) for row in rows] == [("8.8.8.8", ENTRY[1].hex())]
+
+
+async def test_enormous_cache_timestamp_falls_back_to_manifest(offline, tmp_path):
+    cache = tmp_path / "CC Network" / "pool" / "peers-v1.json"
+    cache.parent.mkdir(parents=True)
+    row = json.loads(manifest(ENTRY))["nodes"][0]
+    cache.write_text(json.dumps([{**row, "seen": 10**399}]), encoding="ascii")
+    offline.body = manifest(NEIGHBOR)
+    offline.replies = {ENTRY: [], NEIGHBOR: []}
+    async with running(offline) as discovery:
+        await until(lambda: discovery.snapshot() == [NEIGHBOR])
+    assert offline.probes == [(NEIGHBOR, None)]
+
+
+@pytest.mark.parametrize("verified_hints", [False, True])
+async def test_full_table_recovers_through_new_manifest_after_all_peers_fail(
+    offline, monkeypatch, verified_hints
+):
+    from mycellm.cluster import pool_bootstrap
+
+    monkeypatch.setattr(pool_bootstrap, "_REFRESH", 0.25)
+    monkeypatch.setattr(pool_bootstrap, "_GITHUB_RETRY", 0.1)
+    seeds = [(("8.8.7." + str(i), 47681), bytes([i]) * 32) for i in range(1, 65)]
+    roots, hints = seeds[:10], seeds[10:]
+    offline.body = manifest(*roots)
+    offline.replies = {seed: hints[i * 6 : i * 6 + 6] for i, seed in enumerate(roots)}
+    if verified_hints:
+        offline.replies.update({seed: [] for seed in hints})
+
+    async with running(offline) as discovery:
+        await until(lambda: len({s for s, _ in offline.probes}) == 64)
+        assert discovery.snapshot()
+        replacement = (roots[0][0], b"x" * 32)
+        offline.body = manifest(NEIGHBOR, replacement)
+        offline.replies = {NEIGHBOR: [replacement], replacement: []}
+        await until(lambda: len(offline.requests) >= 2)
+        await asyncio.sleep(0.08)
+        assert discovery.snapshot() == [NEIGHBOR]
+    assert (replacement, None) not in offline.probes

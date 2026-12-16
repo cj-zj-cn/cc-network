@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections import deque
 from dataclasses import dataclass
 import json
 import os
@@ -62,13 +63,13 @@ def _load(path):
         rows = json.loads(data)
         if not isinstance(rows, list) or len(rows) > _CACHE_SIZE:
             return {}
-        now = time()
+        now = int(time())
         cached = {}
         for row in rows:
             if not isinstance(row, dict):
                 return {}
             seen = row.pop("seen", None)
-            if type(seen) is int and 0 <= now - seen < _CACHE_TTL:
+            if type(seen) is int and now - _CACHE_TTL < seen <= now:
                 cached[pool_discovery.parse_node(row)] = seen
         return cached
     except (ValueError, OSError, RecursionError):
@@ -103,6 +104,7 @@ class _Candidate:
     due: float = 0
     failures: int = 0
     live: bool = False
+    trusted: bool = False
 
 
 class Discovery:
@@ -111,6 +113,7 @@ class Discovery:
         self._emit = emit
         self._visible = ()
         self._nodes: dict[Seed, _Candidate] = {}
+        self._retired = deque(maxlen=_CANDIDATES)
         self._status = ""
         base = Path(os.environ.get("LOCALAPPDATA", Path.home()))
         self._path = base / "CC Network" / "pool" / "peers-v1.json"
@@ -136,8 +139,8 @@ class Discovery:
             return helper
         return None
 
-    def _offer(self, seed, seen=0, *, published=False):
-        if len(self._nodes) >= _CANDIDATES or not pool_exchange.valid_seed(seed):
+    def _offer(self, seed, seen=0, *, published=False, pending=()):
+        if not pool_exchange.valid_seed(seed):
             return
         seed = resolve_seed(seed)
         address, pin = seed
@@ -145,12 +148,26 @@ class Discovery:
             own, key = self._helper.seed
             if address == own or pin == key:
                 return
+        if any(addr == address and key != pin for addr, key in self._retired):
+            return
         for (addr, key), other in self._nodes.items():
             # No key substitution. A published alternative can recover a
             # known key whose cached IP stopped working. Keep its old binding.
             if addr == address or key == pin and not (published and other.seen):
                 return
-        self._nodes[seed] = _Candidate(seen)
+        if len(self._nodes) >= _CANDIDATES:
+            # Only reviewed entries can displace failed probes. Prefer dropping
+            # unverified hints. Keep recent trusted bindings across eviction.
+            if not published:
+                return
+            failed = [(s, n) for s, n in self._nodes.items() if n.failures and s not in pending]
+            if not failed:
+                return
+            old, node = min(failed, key=lambda pair: (pair[1].trusted, pair[1].seen))
+            if node.trusted:
+                self._retired.append(old)
+            del self._nodes[old]
+        self._nodes[seed] = _Candidate(seen, trusted=published or bool(seen))
 
     async def _probe(self, seed):
         helper = self._active()
@@ -173,6 +190,7 @@ class Discovery:
             if other[1] == seed[1]:
                 previous.seen = 0
         node = self._nodes[seed]
+        node.trusted = True
         node.live, node.failures = True, 0
         node.seen, node.due = int(time()), now + _REFRESH
         for hint in hints:
@@ -182,6 +200,7 @@ class Discovery:
         """Start only on opt-in. The caller owns this task and the helper's lifetime."""
         loop = asyncio.get_running_loop()
         self._nodes.clear()
+        self._retired.clear()
         self._publish("正在寻找 CC 节点…")
         for seed, seen in _load(self._path).items():
             self._offer(seed, seen)
@@ -230,7 +249,7 @@ class Discovery:
                             message = "暂时无法读取 GitHub 节点清单，将自动重试。"
                         else:
                             for entry in published:
-                                self._offer(entry, published=True)
+                                self._offer(entry, published=True, pending=pending.values())
                             if not published:
                                 message = "GitHub 首批节点清单为空，将自动重试。"
                             elif any(node.due <= now for node in self._nodes.values()):
