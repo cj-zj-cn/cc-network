@@ -82,6 +82,7 @@ def test_frozen_check(tmp_path, monkeypatch):
     report = json.loads(target.read_text(encoding="utf8"))
     assert report["window"] == "ok"
     assert report["lobby"] == "ok"
+    assert report["hall"] == "ok"
     assert report["ledger"] == [6000000000, 4000000000, 2000000000]
     assert not profile.exists()
 

@@ -1,4 +1,4 @@
-"""CC Network desktop pilot. Private group lobby and local inference."""
+"""CC Network desktop pilot. Model browser and Windows diagnostics."""
 from __future__ import annotations
 
 import argparse
@@ -222,15 +222,22 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--check", type=Path, help="Write a new local diagnostics JSON file and exit")
     parser.add_argument("--model", help="Optional installed model for a real arithmetic check")
+    diagnostics = parser.add_mutually_exclusive_group()
+    diagnostics.add_argument("--paired-test", action="store_true", help="Open paired diagnostics")
+    diagnostics.add_argument("--legacy-lobby", action="store_true", help="Open the legacy test lobby")
     args = parser.parse_args()
-    from mycellm.cluster.desktop import Lobby
+    from mycellm.cluster.hall_ui import Hall
 
     root = tk.Tk()
-    Lobby(root)
     if args.check:
+        from mycellm.cluster.desktop import Lobby
         from mycellm.cluster.paired_ui import open_paired
 
         root.withdraw()
+        hall = Hall(root, start=False)
+        legacy = tk.Toplevel(root)
+        legacy.withdraw()
+        Lobby(legacy)
         local = tk.Toplevel(root)
         local.withdraw()
         Window(local)
@@ -238,8 +245,8 @@ def main():
         paired.window.withdraw()
         root.update_idletasks()
         paired.close()
-        root.destroy()
-        result = {"ledger": check_ledger(), "window": "ok", "lobby": "ok", "paired": "ok"}
+        hall.close()
+        result = {"ledger": check_ledger(), "window": "ok", "lobby": "ok", "paired": "ok", "hall": "ok"}
         if args.model:
             parts = []
             result["usage"] = asyncio.run(ask(args.model, "Return only the number 17 + 25.", parts.append))
@@ -247,6 +254,23 @@ def main():
         with args.check.open("x", encoding="utf-8") as report:
             json.dump(result, report, ensure_ascii=False)
         return
+    if args.paired_test:
+        from mycellm.cluster.paired_ui import open_paired
+
+        root.withdraw()
+        paired = open_paired(root)
+
+        def exit_after_cleanup(event):
+            if event.widget is paired.window:
+                root.after_idle(root.destroy)
+
+        paired.window.bind("<Destroy>", exit_after_cleanup, add="+")
+    elif args.legacy_lobby:
+        from mycellm.cluster.desktop import Lobby
+
+        Lobby(root)
+    else:
+        Hall(root)
     root.mainloop()
 
 

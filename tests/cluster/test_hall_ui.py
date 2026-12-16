@@ -1,0 +1,203 @@
+"""Single-window UI tests. No outbound traffic, model downloads or real device needed."""
+
+import gc
+import sys
+import time
+
+import pytest
+
+from mycellm.cluster import hall_ui
+from mycellm.cluster.gguf import Model
+from mycellm.cluster.runtime import GPU
+
+pytestmark = pytest.mark.skipif(sys.platform != "win32", reason="Windows Tk")
+
+
+@pytest.fixture(scope="module")
+def tk_root():
+    import tkinter as tk
+
+    gc.collect()
+    root = tk.Tk()
+    root.withdraw()
+    yield root
+    root.destroy()
+    gc.collect()
+
+
+@pytest.fixture
+def app(tk_root, tmp_path, monkeypatch):
+    import tkinter as tk
+
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+    monkeypatch.setenv("CC_PROFILE_DIR", str(tmp_path / "profile"))
+    root = tk.Toplevel(tk_root)
+    root.withdraw()
+    window = hall_ui.Hall(root, start=False)
+    yield window
+    window.close()
+    gc.collect()
+
+
+def wait(app, check):
+    until = time.monotonic() + 8
+    while not check():
+        assert time.monotonic() < until, app.status.get()
+        app.root.update()
+        time.sleep(0.01)
+
+
+def fake(path, digest="f" * 64):
+    return Model(path, digest, "Sample Instruct", "Q4_K_M", 2048, 123, (1024**2,) * 48, 10 << 20)
+
+
+def test_lobby_is_single_window_and_browsing_requires_no_gpu(app):
+    import tkinter as tk
+
+    assert app.page == "global" and app.selected.automatic
+    assert not app.gpu and len(app.rows()) >= 4
+    app.search.set("32B")
+    assert len(app.rows()) == 1 and app.selected.scale == "32B"
+    app.search.set("absent")
+    assert not app.rows()
+    app.search.set("")
+    app.use()
+    assert app.page == "use" and not app.chat_enabled
+    app.navigate("local")
+    assert not app.rows()
+    assert not any(isinstance(w, tk.Toplevel) for w in app.root.winfo_children())
+
+
+def test_local_file_changes_budget_without_publishing_anything(app, monkeypatch, tmp_path):
+    path = tmp_path / "one.gguf"
+    monkeypatch.setattr(hall_ui.hall_local, "inspect", fake)
+    app.gpu = GPU("Vulkan0", "GPU", 40 << 20, 60 << 20)
+    app.load_file(path)
+    wait(app, lambda: app.selected.model is not None)
+    assert app.percent.get() == 85 and app.layer_count() == 24
+    app.percent.set(100)
+    assert app.layer_count() == 30
+    app.save_budget()
+    assert hall_ui.Preferences.load(app.profile).percent == 100
+    app.navigate("local")
+    assert len(app.rows()) == 1
+    app.navigate("downloads")
+    assert app.page == "downloads" and not app.downloading
+
+
+def test_download_requires_click_and_inspection_before_ready(app, monkeypatch, tmp_path):
+    downloader = hall_ui.hall_download
+    model = tmp_path / downloader.MODEL_NAME
+    calls = []
+
+    def download(directory, source, progress, cancel):
+        calls.append(source)
+        progress("模拟传输", 10, 20)
+        return model
+
+    monkeypatch.setattr(downloader, "download", download)
+    monkeypatch.setattr(downloader, "required_bytes", lambda root: 0)
+    monkeypatch.setattr(hall_ui.hall_local, "inspect", lambda p: fake(p, downloader.MODEL_SHA256))
+    app.navigate("downloads")
+    assert not calls
+    app.begin_download()
+    wait(app, lambda: not app.downloading)
+    assert calls == [None] and app.catalog.first.model.path == model
+    assert model in hall_ui.Preferences.load(app.profile).files
+    app.navigate("global")
+    assert app.catalog.first in app.rows()
+
+
+def test_cancel_and_invalid_file_keep_existing_selection(app, monkeypatch, tmp_path):
+    def failure(p):
+        raise ValueError("bad file")
+
+    monkeypatch.setattr(hall_ui.hall_local, "inspect", failure)
+    app.load_file(tmp_path / "bad.gguf")
+    wait(app, lambda: not app.importing)
+    assert not app.selected.model
+    assert "失败" in app.status.get() or "无效" in app.status.get()
+
+    def cancelled(directory, source, progress, cancel):
+        assert cancel.wait(3)
+        raise InterruptedError
+
+    monkeypatch.setattr(hall_ui.hall_download, "download", cancelled)
+    monkeypatch.setattr(hall_ui.hall_download, "required_bytes", lambda root: 0)
+    app.navigate("downloads")
+    app.begin_download()
+    app.cancel_download()
+    wait(app, lambda: not app.downloading)
+    assert not app.catalog.first.model and "取消" in app.status.get()
+
+
+def test_ollama_reassigned_after_scan_cannot_send_to_different_weights(app, monkeypatch, tmp_path):
+    from mycellm import cc_windows
+
+    calls = []
+
+    async def ask(tag, prompt, emit):
+        calls.append(prompt)
+
+    monkeypatch.setattr(cc_windows, "ask", ask)
+    monkeypatch.setattr(app, "probe", lambda: None)
+    tag = "sample:latest"
+    blob = tmp_path / ("sha256-" + "f" * 64)
+    tags = {blob: tag}
+    monkeypatch.setattr(hall_ui.hall_local, "ollama_tags", lambda: tags)
+    app.select(app.catalog.accept(fake(blob), tag))
+    app.use()
+    app.enable_chat()
+    app.prompt.insert(0, "first")
+    app.send()
+    wait(app, lambda: not app.running)
+    assert calls == ["first"]
+    tags.clear()
+    tags[tmp_path / ("sha256-" + "e" * 64)] = tag
+    app.prompt.insert(0, "second")
+    app.send()
+    wait(app, lambda: not app.running)
+    assert calls == ["first"]
+
+
+def test_rescan_removes_deleted_ollama_tag_even_when_gguf_copy_remains(app, monkeypatch, tmp_path):
+    blob = tmp_path / ("sha256-" + "f" * 64)
+    item = app.catalog.accept(fake(blob), "sample:latest")
+    monkeypatch.setattr(app, "probe", lambda: None)
+    monkeypatch.setattr(hall_ui.hall_local, "ollama_tags", lambda: {})
+    monkeypatch.setattr(hall_ui.hall_local, "discover", lambda _: [tmp_path / "copy.gguf"])
+    monkeypatch.setattr(hall_ui.hall_local, "inspect", fake)
+    app.refresh()
+    wait(app, lambda: not app.running)
+    assert item.model and not item.tag
+    assert item.model.path.name == "copy.gguf"
+
+
+def test_import_in_background_does_not_clear_open_chat(app, monkeypatch, tmp_path):
+    monkeypatch.setattr(hall_ui.hall_local, "inspect", fake)
+    item = app.catalog.accept(fake(tmp_path / "a.gguf", "b" * 64), "sample:latest")
+    app.select(item)
+    app.load_file(tmp_path / "new.gguf")
+    app.use()
+    app.enable_chat()
+    app.prompt.insert(0, "draft")
+    wait(app, lambda: not app.importing)
+    assert app.selected is item and app.page == "use"
+    assert app.prompt.get() == "draft"
+
+
+def test_startup_verification_prevents_duplicate_14b_download(app, monkeypatch, tmp_path):
+    downloader = hall_ui.hall_download
+    calls = []
+    monkeypatch.setattr(app, "probe", lambda: None)
+    monkeypatch.setattr(hall_ui.hall_local, "ollama_tags", lambda: {})
+    monkeypatch.setattr(hall_ui.hall_local, "discover", lambda _: [tmp_path / "old.gguf"])
+    monkeypatch.setattr(hall_ui.hall_local, "inspect", lambda p: fake(p, downloader.MODEL_SHA256))
+    monkeypatch.setattr(downloader, "download", lambda *args: calls.append(True))
+    monkeypatch.setattr(downloader, "required_bytes", lambda _: 1)
+    app.refresh()
+    app.navigate("downloads")
+    app.start_btn.invoke()
+    wait(app, lambda: not app.running)
+    assert app.catalog.first.model and not calls
+    assert app.start_btn["state"] == "disabled"
