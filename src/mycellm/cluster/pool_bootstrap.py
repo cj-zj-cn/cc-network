@@ -150,11 +150,23 @@ class Discovery:
                 return
         if any(addr == address and key != pin for addr, key in self._retired):
             return
-        for (addr, key), other in self._nodes.items():
+        superseded = []
+        for old, other in self._nodes.items():
+            addr, key = old
+            if old == seed:
+                if published:
+                    other.trusted = True
+                return
+            if published and not other.trusted and (addr == address or key == pin):
+                superseded.append(old)
+                continue
             # No key substitution. A published alternative can recover a
             # known key whose cached IP stopped working. Keep its old binding.
             if addr == address or key == pin and not (published and other.seen):
                 return
+        # Only discard hints once every trusted binding has been checked.
+        for old in superseded:
+            del self._nodes[old]
         if len(self._nodes) >= _CANDIDATES:
             # Only reviewed entries can displace failed probes. Prefer dropping
             # unverified hints. Keep recent trusted bindings across eviction.
@@ -250,10 +262,19 @@ class Discovery:
                         else:
                             for entry in published:
                                 self._offer(entry, published=True, pending=pending.values())
+                            for probe, target in pending.items():
+                                if target not in self._nodes:
+                                    probe.cancel()
                             if not published:
                                 message = "GitHub 首批节点清单为空，将自动重试。"
                             elif any(node.due <= now for node in self._nodes.values()):
                                 message = "正在验证 CC 节点…"
+                        continue
+                    # A superseded probe still counts towards the concurrency
+                    # limit until it settles. Even a late success is obsolete.
+                    if seed not in self._nodes:
+                        if not task.cancelled():
+                            task.exception()
                         continue
                     try:
                         hints = task.result()

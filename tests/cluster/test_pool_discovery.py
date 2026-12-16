@@ -141,6 +141,9 @@ async def test_waiting_volunteers_discover_each_other_and_meet_on_the_same_node(
             del waiting[pin]
 
     monkeypatch.setattr(pool_discovery.peer, "match", match)
+    # The lower pin must get an immediate dial even if both local registrations
+    # started less than one stagger interval ago.
+    monkeypatch.setattr(pool_discovery, "_STAGGER", 5)
     async with asyncio.timeout(4):
         async with asyncio.TaskGroup() as group:
             first = group.create_task(
@@ -224,6 +227,30 @@ async def test_live_limits_registrations_rotates_and_cleans_up_on_deadline(monke
     with pytest.raises(ValueError, match="超时"):
         await pool_discovery.find_live(View(*nodes), None, "f" * 64, 8, 4, False)
     assert set(started) == set(nodes) and not active
+
+
+async def test_live_reaches_last_pin_before_retrying_quiet_nodes(monkeypatch):
+    own = (("192.168.0.1", 47681), bytes(32))
+    nodes = [(("8.8.8." + str(i), 47681), bytes([i]) * 32) for i in range(1, 17)]
+    started, active = [], set()
+
+    async def match(seed, *args, **kwargs):
+        started.append(seed)
+        active.add(seed)
+        assert own in active and len(active) <= 4
+        try:
+            if seed == nodes[-1]:
+                return Link(seed), "head"
+            await asyncio.Event().wait()
+        finally:
+            active.remove(seed)
+
+    monkeypatch.setattr(pool_discovery.peer, "match", match)
+    for name in ("_WAIT", "_POLL", "_STAGGER", "_ROTATE", "_RETRY"):
+        monkeypatch.setattr(pool_discovery, name, getattr(pool_discovery, name) / 500)
+    link, role = await pool_discovery.find_live(View(*reversed(nodes)), own, "f" * 64, 8, 4, False)
+    assert link.seed == nodes[-1] and role == "head"
+    assert started == [own, *nodes] and not active
 
 
 async def test_cancel_during_live_cleanup_also_closes_winning_link(monkeypatch):

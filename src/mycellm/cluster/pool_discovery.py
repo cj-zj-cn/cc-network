@@ -152,6 +152,7 @@ async def find_live(discovery, own, digest, layers, capacity, relay):
     loop = asyncio.get_running_loop()
     active, due = {}, {}
     arrivals = set()
+    next_start = loop.time()
     winner = None
 
     async def attempt(seed):
@@ -192,19 +193,20 @@ async def find_live(discovery, own, digest, layers, capacity, relay):
                 # occupy every slot indefinitely and starve later arrivals.
                 ready = [s for s in due if s not in active and due[s] <= now]
                 late = [s for s in ready if s in arrivals]
-                if late and len(active) == _SLOTS:
+                if late and len(active) == _SLOTS and now >= next_start:
                     # Rotate the lowest-priority remote slot early. Wait for
                     # shutdown before binding another socket.
                     if not any(t.cancelling() for t in active.values()):
                         victim = max((s for s in active if s != own), key=lambda s: s[1])
                         active[victim].cancel()
-                elif ready and len(active) < _SLOTS:
+                elif ready and len(active) < _SLOTS and now >= next_start:
                     seed = min(late or ready, key=due.get)
                     arrivals.discard(seed)
                     active[seed] = asyncio.create_task(attempt(seed))
-                    for other in ready:
-                        if other != seed:
-                            due[other] = max(due[other], now + _STAGGER)
+                    # Stagger a backlog without resetting anyone else's wait.
+                    # A lone local listener must not delay a new lower pin.
+                    if len(ready) > 1:
+                        next_start = now + _STAGGER
                 if active:
                     await asyncio.wait(
                         active.values(), timeout=_POLL, return_when=asyncio.FIRST_COMPLETED

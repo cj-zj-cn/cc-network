@@ -195,6 +195,21 @@ async def test_release_pins_survive_failed_probe_and_conflicting_referral(offlin
     assert not offline.requests
 
 
+@pytest.mark.parametrize("hint", [(NEIGHBOR[0], THIRD[1]), (THIRD[0], NEIGHBOR[1])])
+async def test_reviewed_entry_supersedes_failed_conflicting_referral(offline, monkeypatch, hint):
+    from mycellm.cluster import pool_bootstrap
+
+    monkeypatch.setattr(pool_bootstrap, "_REFRESH", 0.1)
+    monkeypatch.setattr(pool_discovery, "seeds", lambda: [ENTRY])
+    offline.body = manifest(NEIGHBOR)
+    offline.replies = {ENTRY: [hint], NEIGHBOR: []}
+    async with running(offline) as discovery:
+        await until(lambda: (hint, None) in offline.probes)
+        del offline.replies[ENTRY]
+        await until(lambda: offline.requests and discovery.snapshot())
+        assert discovery.snapshot() == [NEIGHBOR]
+
+
 def volunteer():
     return SimpleNamespace(
         seed=THIRD,
@@ -203,6 +218,35 @@ def volunteer():
         _closed_helper=False,
         _transport=SimpleNamespace(reader=asyncio.current_task()),
     )
+
+
+async def test_stale_in_flight_hint_cannot_override_reviewed_entry(offline, monkeypatch):
+    from mycellm.cluster import pool_bootstrap
+
+    helper = volunteer()
+    hint = (ENTRY[0], NEIGHBOR[1])
+    downloading, probing = asyncio.Event(), asyncio.Event()
+    helper.exchange.recent = lambda: [hint] if downloading.is_set() else []
+
+    async def download():
+        downloading.set()
+        await probing.wait()
+        return [NEIGHBOR]
+
+    async def probe(seed, *, helper=None):
+        if seed == hint:
+            probing.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                pass  # The reply arrived as the superseded probe was being closed.
+        return []
+
+    monkeypatch.setattr(pool_bootstrap, "_download", download)
+    monkeypatch.setattr(pool_exchange, "probe", probe)
+    async with running(offline, helper) as discovery:
+        await until(discovery.snapshot)
+        assert discovery.snapshot() == [NEIGHBOR]
 
 
 async def test_inbound_neighbor_appearing_late_uses_active_helper_only(offline):
