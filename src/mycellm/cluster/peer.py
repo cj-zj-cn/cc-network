@@ -24,6 +24,7 @@ from .peer_helper import (
     Helper,
     MatchOffer,
     Seed,
+    _SharedLocalSeed,
     assist,
     mapped_address,
     parse_helper,
@@ -40,6 +41,7 @@ from .peer_wire import (
     Server,
     bind_address,
     client,
+    is_shared_ipv4,
     pack_address,
     scope,
     unpack_address,
@@ -161,7 +163,7 @@ class _Endpoint(asyncio.DatagramProtocol):
     async def meet(self, allow_relay, *, matched=False):
         mode = (await self.helper.read(1))[0]
         addr = self.helper.address
-        if mode in (0, 1):
+        if mode in (0, 1) and not is_shared_ipv4(addr[0]):
             candidate = unpack_address(await self.helper.read(ADDRESS.size))
             if (
                 candidate in (addr, self.address)
@@ -496,12 +498,20 @@ async def match(
     preferred_port=0,
 ) -> tuple[Link, str]:
     """Find one contributor using a pinned discovery node and signed model offers."""
-    address, pin = resolve_seed(helper)
+    seed = resolve_seed(helper, _match=True)
+    address, pin = seed
     if type(allow_lan) is not bool or type(allow_relay) is not bool:
         raise ValueError("无效的网络选项")
     if type(preferred_port) is not int or preferred_port and not 1024 <= preferred_port <= 65535:
         raise ValueError("无效的首选 UDP 端口")
-    local = _outbound(address, allow_lan)
+    shared_local = isinstance(seed, _SharedLocalSeed)
+    if shared_local:
+        if not allow_lan or not allow_relay:
+            raise PermissionError("本机映射节点需要允许本地连接和中继")
+        # A stale seed must fail to bind if this interface has gone away.
+        local, network = (address[0], 0), "lan"
+    else:
+        local, network = _outbound(address, allow_lan), scope(address[0])
     if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-fA-F]{64}", digest):
         raise ValueError("需要完整的模型 SHA-256 摘要")
     tag = hashlib.sha256(b"CC-M1" + pin + bytes.fromhex(digest)).digest()
@@ -520,7 +530,9 @@ async def match(
         await endpoint.register(address, pin, allow_relay, offer=offer)
         async with asyncio.timeout(INVITE_TTL):
             side = await endpoint.helper.read(1)
-            if side == b"L" and allow_lan and allow_relay and scope(address[0]) == "lan":
+            if shared_local and side != b"L":
+                raise PermissionError("本机映射节点未验证身份")
+            if side == b"L" and allow_lan and allow_relay and network == "lan":
                 from .pool_node import sign_local
 
                 async with asyncio.timeout(CONNECT_TIMEOUT):
@@ -531,7 +543,7 @@ async def match(
             raise PermissionError("助连节点返回了无效的角色")
         async with asyncio.timeout(CONNECT_TIMEOUT):
             other = await MatchOffer.read(endpoint.helper)
-            if not offer.compatible(other, scope(address[0])):
+            if not offer.compatible(other, network):
                 raise PermissionError("助连节点返回了不兼容的匹配")
             # Bind both ordered offers to the existing signed proof. The helper
             # sees public keys but cannot derive either device's pairing secret.

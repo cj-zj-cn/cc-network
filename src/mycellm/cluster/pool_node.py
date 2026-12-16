@@ -12,7 +12,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 from .peer_helper import Helper, assist
 from .peer_identity import _dpapi
-from .peer_wire import bind_address, scope
+from .peer_wire import scope
 
 
 def _operator_key(*, create=True) -> Ed25519PrivateKey:
@@ -48,9 +48,6 @@ def sign_local(pin: bytes, offer, challenge: bytes) -> bytes:
 
 async def serve(bind: str, public_ipv4: str = "", *, allow_relay=True) -> Helper:
     """Bind a fixed UDP port with the operator identity, separate from inference devices."""
-    ip, port = bind_address(bind)
-    if not port:
-        bind = f"[{ip}]:47681" if ":" in ip else f"{ip}:47681"
     return await assist(
         bind,
         public_ipv4=public_ipv4,

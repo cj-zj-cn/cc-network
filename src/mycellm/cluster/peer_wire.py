@@ -31,6 +31,15 @@ ADDRESS = struct.Struct("!B16sH")
 _PRIVATE = tuple(
     ipaddress.ip_network(s) for s in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "fc00::/7")
 )
+_SHARED_IPV4 = ipaddress.IPv4Network("100.64.0.0/10")
+
+
+def is_shared_ipv4(ip: str) -> bool:
+    """Recognize RFC 6598 for local gateway mapping only, never as a peer scope."""
+    try:
+        return isinstance(ip, str) and ipaddress.IPv4Address(ip) in _SHARED_IPV4
+    except ValueError:
+        return False
 
 
 def scope(ip: str) -> str:
@@ -55,7 +64,7 @@ def scope(ip: str) -> str:
     raise ValueError("请使用可路由的单播 IP 地址")
 
 
-def bind_address(bind: str, *, wildcard=False) -> tuple[str, int]:
+def bind_address(bind: str, *, wildcard=False, _mapped_operator=False) -> tuple[str, int]:
     try:
         raw = bind.strip()
         port = 0
@@ -71,6 +80,8 @@ def bind_address(bind: str, *, wildcard=False) -> tuple[str, int]:
         else:
             ip = raw
         addr = ipaddress.ip_address(ip)
+        if _mapped_operator and port in (0, 47681) and is_shared_ipv4(ip):
+            return ip, 47681
         if not wildcard or not addr.is_unspecified:
             scope(ip)
         if "%" in ip or port and not 1024 <= port <= 65535:

@@ -8,6 +8,7 @@ import secrets
 import struct
 from dataclasses import dataclass
 from time import monotonic
+from typing import NamedTuple
 
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
@@ -21,12 +22,20 @@ from .peer_wire import (
     Channel,
     Server,
     bind_address,
+    is_shared_ipv4,
     pack_address,
     scope,
     unpack_address,
 )
 
 Seed = tuple[tuple[str, int], bytes]
+
+
+class _SharedLocalSeed(NamedTuple):
+    """In-process registration only. No invitation or discovery parser emits this type."""
+
+    address: tuple[str, int]
+    pin: bytes
 
 
 def parse_helper(code):
@@ -42,7 +51,7 @@ def parse_helper(code):
         raise ValueError("无效的 CC 助连节点地址或公钥指纹") from None
 
 
-def resolve_seed(seed: Seed | str) -> Seed:
+def resolve_seed(seed: Seed | str, *, _match=False) -> Seed:
     if isinstance(seed, str):
         return parse_helper(seed)
     if isinstance(seed, tuple) and len(seed) == 2:
@@ -55,21 +64,26 @@ def resolve_seed(seed: Seed | str) -> Seed:
             and isinstance(pin, bytes)
             and len(pin) == 32
         ):
+            if _match and isinstance(seed, _SharedLocalSeed):
+                if address[1] != 47681 or not is_shared_ipv4(address[0]):
+                    raise ValueError("无效的本机发现节点地址")
+                return seed
             return unpack_address(pack_address(address)), pin
     raise ValueError("无效的公共节点地址或公钥指纹")
 
 
-def mapped_address(local, public_ipv4):
+def mapped_address(local, public_ipv4, *, _operator=False):
     """Advertise an existing same-port mapping. UDP still binds the local interface."""
     if public_ipv4 == "":
         return None
     ip, port = local
+    shared = _operator and port == 47681 and is_shared_ipv4(ip)
     if (
         not isinstance(public_ipv4, str)
         or ":" in public_ipv4
         or scope(public_ipv4) != "wan"
         or ":" in ip
-        or scope(ip) != "lan"
+        or (not shared and scope(ip) != "lan")
         or not port
     ):
         raise ValueError("已有同端口映射需要本机内网 IPv4、固定 UDP 端口和公网 IPv4")
@@ -167,6 +181,8 @@ class Helper(Server):
         self.local_seed = (transport.address, self._pin) if self._advertised else self.seed
         self._scope = scope(address[0])
         if self._operator_key and pool_exchange.valid_seed(self.seed):
+            if self._advertised and is_shared_ipv4(transport.address[0]):
+                self.local_seed = _SharedLocalSeed(transport.address, self._pin)
             self.exchange = pool_exchange.Exchange(self.seed, self._operator_key)
             self.exchange.connection_made(transport)
 
@@ -218,16 +234,19 @@ class Helper(Server):
                 role, relay = await channel.read(2)
                 if relay not in (0, 1):
                     raise ValueError
-                if scope(channel.address[0]) != self._scope and not (
-                    relay and self._local(channel)
-                ):
-                    raise ValueError
-                pack_address(channel.address)
+                local = self._local(channel)
+                if local:
+                    if not relay or not 1024 <= channel.address[1] <= 65535:
+                        raise ValueError
+                else:
+                    if scope(channel.address[0]) != self._scope:
+                        raise ValueError
+                    pack_address(channel.address)
                 if self._allow_match:
                     if role != ord("M"):
                         raise PermissionError
                     offer = await MatchOffer.read(channel)
-                    if self._local(channel):
+                    if local:
                         await self._verify_local(channel, offer)
                     token = next(
                         (
@@ -356,7 +375,10 @@ async def assist(
         raise ValueError("请输入正整数限额")
     if max_pairs > 128 or max_seconds > 86400:
         raise ValueError("超出助连节点连接数或时长限制")
-    address = bind_address(bind)
+    operator = _operator_key is not None
+    address = bind_address(bind, _mapped_operator=operator and bool(public_ipv4))
+    if operator and not address[1]:
+        address = (address[0], 47681)
     helper = Helper(
         _operator_key if _operator_key is not None else Ed25519PrivateKey.generate(),
         max_pairs,
@@ -364,8 +386,8 @@ async def assist(
         max_seconds,
         allow_match=allow_match,
         allow_relay=allow_relay,
-        advertised=mapped_address(address, public_ipv4),
-        operator=_operator_key is not None,
+        advertised=mapped_address(address, public_ipv4, _operator=operator),
+        operator=operator,
     )
     UDP(address, helper, preferred_port=preferred_port)
     return helper

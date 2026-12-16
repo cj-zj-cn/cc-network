@@ -5,11 +5,22 @@ import hashlib
 import json
 import socket
 from contextlib import AsyncExitStack
+from dataclasses import replace
+from types import SimpleNamespace
 
 import pytest
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
-from mycellm.cluster import peer, peer_helper, peer_wire
+from mycellm.cluster import peer, peer_helper, peer_wire, pool_discovery, pool_exchange, pool_node
+
+
+def test_shared_ipv4_is_distinct_from_lan_and_public_addresses():
+    for ip in ("100.64.0.0", "100.90.1.8", "100.127.255.255"):
+        assert peer_wire.is_shared_ipv4(ip)
+        with pytest.raises(ValueError):
+            peer_wire.scope(ip)
+    for ip in ("100.63.255.255", "100.128.0.0", "192.168.1.8", "::ffff:100.64.0.1", "bad"):
+        assert not peer_wire.is_shared_ipv4(ip)
 
 
 @pytest.fixture
@@ -72,8 +83,6 @@ async def test_typed_seeds_require_valid_addresses_pins_and_explicit_local_acces
 async def test_operator_restarts_with_distinct_pinned_identity_and_accepts_only_match(
     sessions, tmp_path
 ):
-    from mycellm.cluster import pool_node
-
     port = unused_port()
     bind = f"127.0.0.1:{port}"
     first = await pool_node.serve(bind)
@@ -106,8 +115,6 @@ async def test_operator_restarts_with_distinct_pinned_identity_and_accepts_only_
 async def test_export_public_metadata_only_and_refresh_mapped_address(
     sessions, tmp_path, monkeypatch
 ):
-    from mycellm.cluster import pool_node
-
     def loopback(bind, protocol, **options):
         assert bind == ("192.168.1.8", 47681)
         return peer_wire.UDP(("127.0.0.1", 0), protocol, **options)
@@ -145,23 +152,32 @@ async def test_export_public_metadata_only_and_refresh_mapped_address(
         pool_node.export(transient, tmp_path / "transient.json")
 
 
+@pytest.fixture(params=["192.168.1.8", "100.90.1.8"])
+def lan_ip(request):
+    return request.param
+
+
 @pytest.fixture
-def mapped_network(monkeypatch):
+def mapped_network(monkeypatch, lan_ip):
     # Translate addresses at the UDP boundary. All real packets stay on loopback.
     public = ("1.1.1.1", 47681)
-    private = ("192.168.1.8", 47681)
-    local = ("192.168.1.8", 49800)
+    private = (lan_ip, 47681)
+    local = (lan_ip, 49800)
     remote = ("8.8.8.8", 49801)
-    outsider = ("192.168.1.9", 49802)
+    outsider = (lan_ip[:-1] + "9", 49802)
     routes, sources = {}, {}
     probes = []
 
     class Interface:
         def __init__(self, bind, protocol, *, preferred_port=0):
             self.protocol = protocol
-            self.address = {0: private, 49800: local, 49801: remote, 49802: outsider}[
+            self.address = {0: private, 47681: local, 49800: local, 49801: remote, 49802: outsider}[
                 preferred_port
             ]
+            if self.address == private:
+                assert bind == private
+            elif self.address == local and lan_ip == "100.90.1.8":
+                assert bind == (lan_ip, 0)
             self.wire = peer_wire.UDP(("127.0.0.1", 0), self)
             self.reader = self.wire.reader
             routes[self.address] = self.wire.address
@@ -193,22 +209,114 @@ def mapped_network(monkeypatch):
     return probes
 
 
+async def test_mapped_operator_advertises_only_its_public_address(sessions, mapped_network, lan_ip):
+    node = await pool_node.serve(f"{lan_ip}:47681", "1.1.1.1")
+    sessions.push_async_callback(node.close)
+    assert node.local_seed == ((lan_ip, 47681), node.seed[1])
+    assert node.seed == (("1.1.1.1", 47681), node.seed[1])
+    assert peer_helper.parse_helper(node.address) == node.seed
+    assert node.exchange is not None
+    assert not pool_exchange.valid_seed(node.local_seed)
+
+
+async def test_shared_interface_requires_operator_fixed_port_and_public_mapping(
+    sessions, monkeypatch
+):
+    def unexpected(*args, **kwargs):
+        pytest.fail("invalid mapping reached the network")
+
+    monkeypatch.setattr(peer, "UDP", unexpected)
+    monkeypatch.setattr(peer_helper, "UDP", unexpected)
+    ip = "100.90.1.8"
+    bind = f"{ip}:47681"
+    for public in ("", "100.90.1.9", "10.0.0.1", "2606:4700::1", "bad"):
+        with pytest.raises(ValueError):
+            await pool_node.serve(bind, public)
+    with pytest.raises(ValueError):
+        await pool_node.serve(f"{ip}:47682", "1.1.1.1")
+    with pytest.raises(ValueError):
+        await peer.host(bind, public_ipv4="1.1.1.1")
+    with pytest.raises(ValueError):
+        await peer.assist(bind, public_ipv4="1.1.1.1", allow_match=True)
+    with pytest.raises(ValueError):
+        peer_wire.bind_address(bind, wildcard=True)
+
+
+@pytest.mark.parametrize("lan_ip", ["100.90.1.8"])
+async def test_shared_operator_seed_is_local_only(sessions, mapped_network, lan_ip, monkeypatch):
+    node = await pool_node.serve(lan_ip, "1.1.1.1")
+    sessions.push_async_callback(node.close)
+    address, pin = node.local_seed
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("untrusted or unauthorized address reached the network")
+
+    monkeypatch.setattr(peer, "UDP", unexpected)
+    with pytest.raises(ValueError):
+        peer_wire.pack_address(address)
+    raw = peer_wire.ADDRESS.pack(4, socket.inet_aton(lan_ip), 47681)
+    with pytest.raises(ValueError):
+        peer_wire.unpack_address(raw)
+    with pytest.raises(ValueError):
+        peer_helper.resolve_seed(node.local_seed)
+    with pytest.raises(ValueError):
+        peer_helper.parse_helper(f"CC-H1.{raw.hex()}.{pin.hex()}")
+    with pytest.raises(ValueError):
+        await peer.match((address, pin), "aa" * 32, 8, 4, allow_lan=True)
+    for bad in (
+        node.local_seed._replace(pin=pin[:-1]),
+        node.local_seed._replace(address=(lan_ip, 47682)),
+        node.local_seed._replace(address=("1.1.1.1", 47681)),
+    ):
+        with pytest.raises(ValueError):
+            await peer.match(bad, "aa" * 32, 8, 4, allow_lan=True)
+    with pytest.raises(PermissionError):
+        await peer.match(node.local_seed, "aa" * 32, 8, 4)
+    with pytest.raises(PermissionError):
+        await peer.match(node.local_seed, "aa" * 32, 8, 4, allow_lan=True, allow_relay=False)
+
+
+@pytest.mark.parametrize("lan_ip", ["100.90.1.8"])
+@pytest.mark.parametrize("fault", ["no_challenge", "direct"])
+async def test_shared_registration_requires_challenge_and_relay_only(
+    sessions, mapped_network, lan_ip, monkeypatch, fault
+):
+    node = await pool_node.serve(lan_ip, "1.1.1.1")
+    sessions.push_async_callback(node.close)
+
+    async def skip_challenge(channel, offer):
+        channel.write(b"H")
+
+    def send_direct(channel, relay, offer):
+        other = replace(offer, pin=b"x" * 32, key=b"z" * 32)
+        # The mode alone must be refused before the client even reads a candidate.
+        channel.write(b"T" + other.encode() + b"\x01")
+
+    if fault == "no_challenge":
+        monkeypatch.setattr(node, "_verify_local", skip_challenge)
+    else:
+        monkeypatch.setattr(node, "_wait", send_direct)
+    async with asyncio.timeout(2):
+        with pytest.raises(PermissionError):
+            await peer.match(node.local_seed, "aa" * 32, 8, 4, allow_lan=True, preferred_port=49800)
+    assert not mapped_network
+
+
 @pytest.mark.parametrize("local_first", [True, False])
 async def test_operator_can_contribute_without_nat_loopback(
-    sessions, mapped_network, monkeypatch, local_first
+    sessions, mapped_network, monkeypatch, local_first, lan_ip
 ):
-    from mycellm.cluster import pool_node
-
-    node = await pool_node.serve("192.168.1.8", "1.1.1.1")
+    node = await pool_node.serve(lan_ip, "1.1.1.1")
     sessions.push_async_callback(node.close)
-    assert node.local_seed == (("192.168.1.8", 47681), node.seed[1])
+    assert pool_discovery.local_seed(node.local_seed)
     monkeypatch.setattr(peer, "device_key", Ed25519PrivateKey.generate)
 
     def participant(local):
-        seed = node.local_seed if local else node.seed
-        return peer.match(
-            seed, "aa" * 32, 8, 4, allow_lan=local, preferred_port=49800 if local else 49801
-        )
+        if local:
+            return pool_discovery.find_live(
+                SimpleNamespace(snapshot=list), node.local_seed, "aa" * 32, 8, 4, True
+            )
+        return peer.match(node.seed, "aa" * 32, 8, 4, preferred_port=49801)
 
     async with asyncio.timeout(5):
         waiting = asyncio.create_task(participant(local_first))
@@ -233,11 +341,9 @@ async def test_operator_can_contribute_without_nat_loopback(
 
 @pytest.mark.parametrize("blocked", ["node", "local", "outsider", "identity", "forged"])
 async def test_mapped_node_rejects_unauthorized_local_registration(
-    sessions, mapped_network, tmp_path, monkeypatch, blocked
+    sessions, mapped_network, tmp_path, monkeypatch, blocked, lan_ip
 ):
-    from mycellm.cluster import pool_node
-
-    node = await pool_node.serve("192.168.1.8", "1.1.1.1", allow_relay=blocked != "node")
+    node = await pool_node.serve(lan_ip, "1.1.1.1", allow_relay=blocked != "node")
     sessions.push_async_callback(node.close)
     if blocked == "identity":
         monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "other-user"))

@@ -9,7 +9,7 @@ import re
 import sys
 
 from . import desktop_settings, peer, pool_exchange
-from .peer_helper import resolve_seed
+from .peer_helper import _SharedLocalSeed, resolve_seed
 from .peer_wire import scope
 
 MANIFEST_LIMIT = 8192
@@ -100,7 +100,7 @@ def combine(published, own):
 def local_seed(node):
     # Public releases are strictly WAN-only. The only other source is this
     # process's own explicitly started volunteer service (behind its router).
-    return scope(node[0][0]) == "lan"
+    return isinstance(node, _SharedLocalSeed) or scope(node[0][0]) == "lan"
 
 
 async def _retire(tasks, winner):
