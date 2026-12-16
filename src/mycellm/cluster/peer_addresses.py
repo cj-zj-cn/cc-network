@@ -7,6 +7,7 @@ import ipaddress
 import socket
 from contextlib import contextmanager, suppress
 from ctypes import Structure, c_uint8, c_uint16, c_uint32, c_uint64
+from dataclasses import dataclass
 from sys import platform
 
 from .peer_wire import scope
@@ -151,16 +152,39 @@ def _rows(name, row):
         free(table)
 
 
-def _windows_addresses() -> list[str]:
+@dataclass(frozen=True)
+class _WindowsSource:
+    """Copy the fields needed to rank an address without losing its interface."""
+
+    ip: str
+    luid: int
+    family: int
+    prefix_length: int
+    kind: int
+    physical: bool
+    cost: int | None
+    blocked: bool
+
+    def rank(self, route_metric: int | None) -> tuple:
+        return (
+            not self.physical,
+            route_metric is None,
+            self.cost is None,
+            (self.cost or 0) + (route_metric or 0),
+            self.family == socket.AF_INET6,
+        )
+
+
+def _windows_sources() -> list[_WindowsSource]:
     with _rows("GetIfTable2", _Interface) as rows:
         # IF_TYPE_PPP and IF_TYPE_TUNNEL are fallback choices even when a driver
         # sets HardwareInterface. Ignore inactive and software loopback interfaces.
-        physical = {
-            r.luid: bool(r.flags & 1) and r.kind not in (23, 131)
+        interfaces = {
+            r.luid: (r.kind, bool(r.flags & 1) and r.kind not in (23, 131))
             for r in rows
             if r.status == 1 and r.kind != 24
         }
-    costs, defaults = {}, {}
+    costs = {}
     blocked = set()
     with suppress(OSError, AttributeError), _rows("GetIpInterfaceTable", _IPInterface) as rows:
         for r in rows:
@@ -168,16 +192,11 @@ def _windows_addresses() -> list[str]:
             costs[key] = r.metric
             if r.disable_default_routes:
                 blocked.add(key)
-    with suppress(OSError, AttributeError), _rows("GetIpForwardTable2", _Route) as rows:
-        for r in rows:
-            key = (r.luid, r.prefix.family)
-            if not r.prefix_length and key not in blocked:
-                defaults[key] = min(r.metric, defaults.get(key, r.metric))
 
-    ranked = []
+    sources = []
     with _rows("GetUnicastIpAddressTable", _Unicast) as rows:
         for r in rows:
-            if r.luid not in physical or r.skip_as_source or r.dad_state != 4:  # Preferred
+            if r.luid not in interfaces or r.skip_as_source or r.dad_state != 4:  # Preferred
                 continue
             family = r.address.family
             if family not in (socket.AF_INET, socket.AF_INET6):
@@ -185,7 +204,33 @@ def _windows_addresses() -> list[str]:
             ipv6 = family == socket.AF_INET6
             ip = socket.inet_ntop(family, bytes(r.address.ipv6 if ipv6 else r.address.ipv4))
             key = (r.luid, family)
-            metric = costs.get(key, 0) + defaults.get(key, 0)
-            rank = (not physical[r.luid], key not in defaults, key not in costs, metric, ipv6)
-            ranked.append((rank, ip))
-    return [ip for _, ip in sorted(ranked, key=lambda entry: entry[0])]
+            kind, physical = interfaces[r.luid]
+            sources.append(
+                _WindowsSource(
+                    ip=ip,
+                    luid=r.luid,
+                    family=family,
+                    prefix_length=r.prefix_length,
+                    kind=kind,
+                    physical=physical,
+                    cost=costs.get(key),
+                    blocked=key in blocked,
+                )
+            )
+    return sources
+
+
+def _windows_addresses() -> list[str]:
+    sources = _windows_sources()
+    defaults = {}
+    with suppress(OSError, AttributeError), _rows("GetIpForwardTable2", _Route) as rows:
+        for r in rows:
+            key = (r.luid, r.prefix.family)
+            if not r.prefix_length:
+                defaults[key] = min(r.metric, defaults.get(key, r.metric))
+
+    def rank(source):
+        metric = None if source.blocked else defaults.get((source.luid, source.family))
+        return source.rank(metric)
+
+    return [source.ip for source in sorted(sources, key=rank)]

@@ -72,8 +72,8 @@ def test_hostname_fallback_filters_and_deduplicates(monkeypatch, platform):
     assert peer_addresses.local_addresses() == []
 
 
-@pytest.fixture
-def tables(monkeypatch):
+@pytest.fixture(name="tables")
+def windows_tables(monkeypatch):
     data = {
         "GetIfTable2": [],
         "GetIpInterfaceTable": [],
@@ -86,15 +86,32 @@ def tables(monkeypatch):
     return data
 
 
-def add_source(tables, luid, ip, *, hardware=True, up=True, kind=6, cost=10, state=4, skip=False):
+def add_source(
+    tables,
+    luid,
+    ip,
+    *,
+    hardware=True,
+    up=True,
+    kind=6,
+    cost=10,
+    state=4,
+    skip=False,
+    prefix=24,
+    blocked=False,
+):
     family = socket.AF_INET6 if ":" in ip else socket.AF_INET
     tables["GetIfTable2"].append(
         peer_addresses._Interface(luid=luid, flags=hardware, status=1 if up else 2, kind=kind)
     )
     tables["GetIpInterfaceTable"].append(
-        peer_addresses._IPInterface(luid=luid, family=family, metric=cost)
+        peer_addresses._IPInterface(
+            luid=luid, family=family, metric=cost, disable_default_routes=blocked
+        )
     )
-    source = peer_addresses._Unicast(luid=luid, dad_state=state, skip_as_source=skip)
+    source = peer_addresses._Unicast(
+        luid=luid, dad_state=state, skip_as_source=skip, prefix_length=prefix
+    )
     source.address.family = family
     if family == socket.AF_INET6:
         source.address.ipv6[:] = ipaddress.ip_address(ip).packed
@@ -103,9 +120,11 @@ def add_source(tables, luid, ip, *, hardware=True, up=True, kind=6, cost=10, sta
     tables["GetUnicastIpAddressTable"].append(source)
 
 
-def add_route(tables, luid, metric, family=socket.AF_INET, length=0):
+def add_route(tables, luid, metric, family=socket.AF_INET, length=0, *, gateway="0.0.0.0"):
     route = peer_addresses._Route(luid=luid, metric=metric, prefix_length=length)
     route.prefix.family = family
+    route.next_hop.family = socket.AF_INET
+    route.next_hop.ipv4[:] = ipaddress.IPv4Address(gateway).packed
     tables["GetIpForwardTable2"].append(route)
 
 

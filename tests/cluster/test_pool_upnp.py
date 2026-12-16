@@ -1,6 +1,7 @@
 """Operator-only mapping tests. No SSDP or router traffic."""
 
 import asyncio
+import socket
 import sys
 from types import SimpleNamespace
 
@@ -10,10 +11,12 @@ if sys.platform != "win32":
     pytest.importorskip("async_upnp_client")
 from async_upnp_client.exceptions import UpnpActionError, UpnpError
 
-from mycellm.cluster import pool_upnp
+from mycellm.cluster import peer_addresses, pool_upnp
 from mycellm.cluster.pool_upnp import mapping
+from tests.cluster.test_peer_addresses import add_route, add_source, windows_tables  # noqa: F401
 
 LAN, GW, WAN = "192.168.1.9", "192.168.1.1", "1.1.1.1"
+WIFI, WIFI_GW = "100.90.5.19", "100.90.5.1"
 TARGET = "urn:schemas-upnp-org:device:InternetGatewayDevice:1"
 KEY = {"NewRemoteHost": "", "NewExternalPort": 47681, "NewProtocol": "UDP"}
 ENTRY = {
@@ -63,7 +66,7 @@ class Gateway:
             )
 
     async def prepare(self, lan_ip, public_ip):
-        assert (lan_ip, public_ip) == (LAN, WAN)
+        assert (lan_ip, public_ip) == (self.route[0], WAN)
         self.bound = True
 
     async def async_call_action(self, action, **kwargs):
@@ -99,12 +102,12 @@ class Gateway:
 
 
 @pytest.fixture
-def router(monkeypatch):
+def offline_router(monkeypatch):
     device = Gateway()
 
     class Search:
         def __init__(self, *, callback, source, timeout):
-            assert source == (LAN, 0)
+            assert source == (device.route[0], 0)
             self.callback = callback
 
         async def async_start(self):
@@ -120,7 +123,7 @@ def router(monkeypatch):
             device.stopped = True
 
     async def describe(self, url):
-        assert url == f"http://{GW}/igd"
+        assert url == f"http://{device.route[1]}/igd"
         if device.describe_error:
             raise device.describe_error
         return SimpleNamespace(device_type=TARGET, all_services=device.services)
@@ -130,11 +133,16 @@ def router(monkeypatch):
 
     monkeypatch.setattr("async_upnp_client.search.get_ssdp_socket", offline)
     monkeypatch.setattr(pool_upnp.AiohttpRequester, "async_http_request", offline)
-    monkeypatch.setattr(pool_upnp, "_route", lambda: device.route)
     monkeypatch.setattr(pool_upnp, "SsdpSearchListener", Search)
     monkeypatch.setattr(pool_upnp, "_DISCOVERY_WAIT", 0)
     monkeypatch.setattr(pool_upnp.UpnpFactory, "async_create_device", describe)
     return device
+
+
+@pytest.fixture
+def router(offline_router, monkeypatch):
+    monkeypatch.setattr(pool_upnp, "_route", lambda: offline_router.route)
+    return offline_router
 
 
 async def test_bound_service_gets_only_cc_udp_then_renews_and_releases(router):
@@ -225,14 +233,20 @@ async def test_mapping_error_names_step_without_exposing_router_payload(router, 
 
 @pytest.mark.parametrize(
     "ip,expected",
-    [("100.64.0.1", "CGNAT"), ("192.168.10.2", "多层 NAT"), ("0.0.0.0", "WAN"), ("", "WAN")],
+    [
+        ("100.64.0.1", "CGNAT"),
+        ("100.127.255.254", "CGNAT"),
+        ("192.168.10.2", "多层 NAT"),
+        ("0.0.0.0", "WAN"),
+        ("", "WAN"),
+    ],
 )
 async def test_explain_wan_address_failures(router, ip, expected):
     router.address = ip
     with pytest.raises(ValueError, match=expected):
         async with mapping(prepare=router.prepare):
             pytest.fail("unroutable")
-    assert not router.bound
+    assert not router.bound and not router.writes
 
 
 @pytest.mark.parametrize(
@@ -512,30 +526,130 @@ async def test_route_change_never_contacts_replacement_network(router):
     assert router.writes == 1 and not router.deletes
 
 
-def test_route_selects_private_gateway_on_preferred_local_lan(monkeypatch):
-    from contextlib import nullcontext
-    from socket import AF_INET, inet_aton
-
-    from mycellm.cluster import peer_addresses
-
-    def addr(ip):
-        return SimpleNamespace(family=AF_INET, ipv4=inet_aton(ip))
-
-    tables = {
-        "GetUnicastIpAddressTable": [
-            SimpleNamespace(luid=1, address=addr(LAN), prefix_length=24),
-            SimpleNamespace(luid=2, address=addr("10.0.0.5"), prefix_length=24),
-        ],
-        "GetIpForwardTable2": [
-            SimpleNamespace(
-                luid=i, prefix=addr("0.0.0.0"), prefix_length=0, next_hop=addr(ip), metric=1
-            )
-            for i, ip in [(1, "10.0.0.2"), (2, "10.0.0.1"), (1, GW)]
-        ],
-    }
-    monkeypatch.setattr(peer_addresses, "local_addresses", lambda: [WAN, LAN, "10.0.0.5"])
-    monkeypatch.setattr(peer_addresses, "_rows", lambda name, row: nullcontext(tables[name]))
+def test_route_selects_private_gateway_on_preferred_local_lan(tables):
+    add_source(tables, 1, LAN, cost=5)
+    add_source(tables, 2, "10.0.0.5", cost=15)
+    add_route(tables, 1, 1, gateway="10.0.0.2")
+    add_route(tables, 2, 1, gateway="10.0.0.1")
+    add_route(tables, 1, 5, gateway=GW)
     assert pool_upnp._route() == (LAN, GW)
-    tables["GetIpForwardTable2"].clear()
-    with pytest.raises(ValueError):
+
+
+@pytest.mark.parametrize("virtual", [False, True])
+def test_upnp_uses_shared_wifi_without_exposing_it_as_a_peer_address(tables, virtual):
+    if virtual:
+        add_source(tables, 2, "10.0.0.2", kind=53, hardware=False, prefix=30, cost=1)
+        add_route(tables, 2, 1, gateway="10.0.0.1")
+    add_source(tables, 1, WIFI, kind=71, cost=40)
+    add_route(tables, 1, 10, gateway=WIFI_GW)
+    assert peer_addresses.local_addresses() == (["10.0.0.2"] if virtual else [])
+    assert pool_upnp._route() == (WIFI, WIFI_GW)
+
+
+async def test_shared_wifi_gateway_change_during_bind_stops_before_mapping(tables, offline_router):
+    add_source(tables, 1, WIFI, kind=71)
+    add_route(tables, 1, 10, gateway=WIFI_GW)
+    offline_router.route = WIFI, WIFI_GW
+    offline_router.reply.update(_remote_addr=(WIFI_GW, 1900), location=f"http://{WIFI_GW}/igd")
+
+    async def changed(*args):
+        await offline_router.prepare(*args)
+        add_route(tables, 1, 1, gateway="100.90.5.2")
+
+    with pytest.raises(pool_upnp.MappingError, match="变更"):
+        async with mapping(prepare=changed):
+            pytest.fail("gateway changed")
+    assert offline_router.calls == ["GetExternalIPAddress"]
+
+
+def test_upnp_ranks_only_eligible_routes_by_total_interface_and_route_metric(tables):
+    add_source(tables, 1, LAN, cost=5)
+    add_route(tables, 1, 1, gateway="10.0.0.1")  # Cheap but off-link.
+    add_route(tables, 1, 50, gateway=GW)
+    add_source(tables, 2, WIFI, kind=71, cost=15)
+    add_route(tables, 2, 30, gateway="100.90.5.2")
+    add_route(tables, 2, 20, gateway=WIFI_GW)
+    assert pool_upnp._route() == (WIFI, WIFI_GW)
+    add_route(tables, 1, 25, gateway=GW)
+    assert pool_upnp._route() == (LAN, GW)
+
+
+@pytest.mark.parametrize(
+    "invalid",
+    [
+        {"skip": True},
+        {"state": 3},
+        {"up": False},
+        {"blocked": True},
+        {"hardware": False},
+        {"kind": 23},
+        {"kind": 53},
+        {"kind": 131},
+    ],
+)
+def test_ineligible_duplicate_cannot_mask_or_redirect_physical_source(tables, invalid):
+    add_source(tables, 1, LAN)
+    add_route(tables, 1, 100, gateway=GW)
+    add_source(tables, 2, LAN, **invalid)
+    add_route(tables, 2, 1, gateway="192.168.1.2")
+    assert pool_upnp._route() == (LAN, GW)
+
+
+@pytest.mark.parametrize(
+    "ip,gateway,prefix",
+    [
+        (LAN, "0.0.0.0", 24),
+        (LAN, LAN, 24),
+        (LAN, "192.168.1.0", 24),
+        (LAN, "192.168.1.255", 24),
+        (LAN, GW, 0),
+        (LAN, GW, 33),
+        (WIFI, WIFI_GW, 8),
+        ("192.168.1.255", GW, 24),
+        (WIFI, "100.90.6.1", 24),
+        ("1.1.1.2", WAN, 24),
+        ("169.254.1.2", "169.254.1.1", 24),
+    ],
+)
+def test_default_without_eligible_on_link_router_is_not_reported_as_missing(
+    tables, ip, gateway, prefix
+):
+    add_source(tables, 1, ip, prefix=prefix)
+    add_route(tables, 1, 1, gateway=gateway)
+    with pytest.raises(pool_upnp.MappingError, match="UPnP.*直连") as error:
         pool_upnp._route()
+    assert ip not in str(error.value) and gateway not in str(error.value)
+
+
+def test_ineligible_default_cannot_be_used_on_another_interface(tables):
+    add_source(tables, 1, WIFI, kind=71)
+    add_source(tables, 2, "100.90.5.2", hardware=False, kind=53)
+    add_route(tables, 2, 1, gateway=WIFI_GW)
+    with pytest.raises(pool_upnp.MappingError, match="UPnP.*直连"):
+        pool_upnp._route()
+
+
+def test_default_requires_ipv4_next_hop(tables):
+    add_source(tables, 1, LAN)
+    add_route(tables, 1, 1, gateway=GW)
+    tables["GetIpForwardTable2"][0].next_hop.family = socket.AF_INET6
+    with pytest.raises(pool_upnp.MappingError, match="UPnP.*直连"):
+        pool_upnp._route()
+
+
+def test_upnp_requires_a_matching_enabled_ip_interface(tables):
+    add_source(tables, 1, LAN)
+    add_route(tables, 1, 1, gateway=GW)
+    tables["GetIpInterfaceTable"].clear()
+    assert peer_addresses.local_addresses() == [LAN]
+    with pytest.raises(pool_upnp.MappingError, match="UPnP.*直连"):
+        pool_upnp._route()
+
+
+def test_no_ipv4_default_is_distinct_from_an_ineligible_gateway(tables):
+    add_source(tables, 1, WIFI, kind=71)
+    add_route(tables, 1, 1, family=socket.AF_INET6)
+    add_route(tables, 1, 1, length=24, gateway=WIFI_GW)
+    with pytest.raises(pool_upnp.MappingError, match="Windows.*IPv4 默认路由.*UPnP") as error:
+        pool_upnp._route()
+    assert WIFI not in str(error.value) and WIFI_GW not in str(error.value)

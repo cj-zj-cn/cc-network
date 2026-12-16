@@ -8,11 +8,11 @@ import socket
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass
-from ipaddress import AddressValueError, IPv4Address, IPv4Network
+from ipaddress import IPv4Address, IPv4Network
 from urllib.parse import urlsplit
 
 from . import peer_addresses
-from .peer_wire import scope
+from .peer_wire import is_shared_ipv4, scope
 
 try:
     from async_upnp_client.aiohttp import AiohttpRequester
@@ -90,35 +90,53 @@ def _ipv4(value, kind: str) -> bool:
         return False
 
 
+def _on_link(source: peer_addresses._WindowsSource, gateway: IPv4Address) -> bool:
+    if not 0 < source.prefix_length <= 32 or source.ip == str(gateway):
+        return False
+    network = IPv4Network((source.ip, source.prefix_length), strict=False)
+    first, last = network.network_address, network.broadcast_address
+    # Require distinct hosts and a subnet entirely inside RFC 1918 or RFC 6598.
+    # An overly broad mask must not make an unrelated router appear local.
+    return (
+        first < IPv4Address(source.ip) < last
+        and first < gateway < last
+        and all(_ipv4(ip, "lan") or is_shared_ipv4(ip) for ip in (str(first), str(last)))
+    )
+
+
 def _route() -> tuple[str, str]:
-    """Use only the preferred LAN and its own on-link default IPv4 router."""
-    addresses = [ip for ip in peer_addresses.local_addresses() if _ipv4(ip, "lan")]
-    with peer_addresses._rows("GetUnicastIpAddressTable", peer_addresses._Unicast) as rows:
-        interfaces = {
-            str(IPv4Address(bytes(row.address.ipv4))): (row.luid, row.prefix_length)
-            for row in rows
-            if row.address.family == socket.AF_INET
-        }
+    """Rank usable source and gateway pairs before discarding the Windows LUID."""
+    sources = [
+        s
+        for s in peer_addresses._windows_sources()
+        if s.family == socket.AF_INET
+        and s.physical
+        and s.kind in (6, 71)  # Ethernet or Wi-Fi
+        and s.cost is not None
+        and not s.blocked
+    ]
+    has_default = False
+    candidates = []
     with peer_addresses._rows("GetIpForwardTable2", peer_addresses._Route) as rows:
-        for ip in addresses:
-            if ip not in interfaces:
+        for route in rows:
+            if (
+                route.prefix.family != socket.AF_INET
+                or route.prefix_length
+                or any(route.prefix.ipv4)
+            ):
                 continue
-            luid, bits = interfaces[ip]
-            network = IPv4Network((ip, bits), strict=False)
-            candidates = []
-            for route in rows:
-                if (
-                    route.luid != luid
-                    or route.prefix_length
-                    or route.prefix.family != socket.AF_INET
-                ):
-                    continue
-                gateway = IPv4Address(bytes(route.next_hop.ipv4))
-                if gateway in network and str(gateway) != ip and _ipv4(str(gateway), "lan"):
-                    candidates.append((route.metric, str(gateway)))
-            if candidates:
-                return ip, min(candidates)[1]
-    raise MappingError("未找到局域网 IPv4 默认网关，请检查 Windows 网卡和 VPN 路由。")
+            has_default = True
+            if route.next_hop.family != socket.AF_INET:
+                continue
+            gateway = IPv4Address(bytes(route.next_hop.ipv4))
+            for source in sources:
+                if route.luid == source.luid and _on_link(source, gateway):
+                    candidates.append((source.rank(route.metric), source.ip, str(gateway)))
+    if candidates:
+        return min(candidates)[1:]
+    if not has_default:
+        raise MappingError("Windows 未提供 IPv4 默认路由，无法使用 UPnP。")
+    raise MappingError("Windows 有 IPv4 默认路由，但没有适合 UPnP 的直连网关。")
 
 
 def _supported(service: UpnpService) -> bool:
@@ -213,14 +231,9 @@ async def _public(service: UpnpService) -> str:
         raise MappingError("路由器 WAN 未返回有效 IPv4，请检查外网连接。")
     if _ipv4(ip, "lan"):
         raise MappingError("路由器 WAN 使用内网 IPv4，可能存在多层 NAT，请检查上级网关。")
+    if is_shared_ipv4(ip):
+        raise MappingError("路由器 WAN 使用运营商共享地址（CGNAT），请向运营商确认公网 IPv4。")
     if not _ipv4(ip, "wan"):
-        try:
-            if IPv4Address(ip) in IPv4Network("100.64.0.0/10"):
-                raise MappingError(
-                    "路由器 WAN 使用运营商共享地址（CGNAT），请向运营商确认公网 IPv4。"
-                )
-        except AddressValueError:
-            pass
         raise MappingError("路由器 WAN 未提供可用的公网 IPv4，无法建立公网映射。")
     return ip
 
