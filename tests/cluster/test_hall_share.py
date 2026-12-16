@@ -550,6 +550,64 @@ def test_upnp_diagnosis_without_seed_or_manual_start(windows, monkeypatch, worke
     a.share.node_btn.invoke()
     wait(a, lambda: not a.share.node)
     assert "永久映射" in a.share.volunteer_status.get()
+    assert "开始共享" in a.share.volunteer_status.get()
+    assert not a.share.helper and not a.share.copy_btn.winfo_manager()
+
+
+def test_failed_volunteer_cleanup_does_not_suggest_retrying(windows, monkeypatch):
+    from contextlib import asynccontextmanager
+    from mycellm.cluster import pool_upnp
+
+    @asynccontextmanager
+    async def fail(*, prepare):
+        raise pool_upnp.CleanupError("无法确认清理结果，请检查原路由器上的 UDP 47681 映射。")
+        yield
+
+    monkeypatch.setattr(pool_upnp, "mapping", fail)
+    app = windows(loaded=False)
+    app.navigate("share")
+    app.share.node_btn.invoke()
+    wait(app, lambda: not app.share.node)
+    note = app.share.volunteer_status.get()
+    assert "清理" in note and "47681" in note and "开始共享" not in note
+
+
+@pytest.mark.parametrize("has_router", [True, False])
+async def test_public_ipv6_does_not_hide_shared_ipv4_router(monkeypatch, has_router):
+    from contextlib import asynccontextmanager
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+    from mycellm.cluster import hall_share, pool_node, pool_upnp
+
+    # The ordinary peer list deliberately excludes shared-space addresses.
+    monkeypatch.setattr(hall_share, "local_addresses", lambda: ["2606:4700::1"])
+
+    def route():
+        if not has_router:
+            raise pool_upnp.MappingError("没有适合 UPnP 的 IPv4 网关")
+        return "100.64.7.8", "100.64.7.1"
+
+    @asynccontextmanager
+    async def mapping(*, prepare):
+        await prepare(route()[0], "1.1.1.1")
+        yield lease
+
+    helper = SimpleNamespace(close=AsyncMock())
+    lease = object()
+    start = AsyncMock(return_value=helper)
+    serve = AsyncMock(return_value=helper)
+    monkeypatch.setattr(pool_node, "serve", serve)
+    monkeypatch.setattr(pool_upnp, "_route", route)
+    monkeypatch.setattr(pool_upnp, "mapping", mapping)
+    async with hall_share._service(start, True, True) as (node, mapped):
+        assert node is helper and mapped is (lease if has_router else None)
+    if has_router:
+        start.assert_not_awaited()
+        serve.assert_awaited_once_with("100.64.7.8", "1.1.1.1", allow_relay=True)
+    else:
+        start.assert_awaited_once_with(allow_relay=True)
+        serve.assert_not_awaited()
+    helper.close.assert_awaited_once()
 
 
 def test_direct_ipv4_skips_router(windows, monkeypatch):

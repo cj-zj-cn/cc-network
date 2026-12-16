@@ -114,18 +114,23 @@ async def _match(job, model, percent, relay, discovery, seed, capacity):
 
 
 async def _volunteer(job, start, upnp, relay):
+    started = False
     try:
         async with (
             _service(start, upnp, relay) as (helper, lease),
             _discover(job, helper) as discovery,
         ):
+            started = True
             job.emit("online", (helper, lease is not None, discovery))
             while True:
                 await asyncio.sleep(_RENEW_INTERVAL)
                 if lease:
                     await lease.renew()
     except pool_upnp.MappingError as exc:
-        raise ValueError(str(exc)) from None
+        message = str(exc)
+        if not started and not isinstance(exc, pool_upnp.CleanupError):
+            message = f"{message} 仍可点「开始共享」主动连接其他节点。"
+        raise ValueError(message) from None
 
 
 async def _supervise(lease, activity, job, resources):
@@ -176,8 +181,19 @@ async def _service(start, upnp, relay, *, sharing=False):
 
         # Keep the bound socket until verification and removal have finished.
         addresses = local_addresses()
-        ipv6_only = pick_address(addresses, "wan", 6) and not pick_address(addresses, "lan", 4)
-        if upnp and not pick_address(addresses, "wan", 4) and not ipv6_only:
+        use_router = upnp and not pick_address(addresses, "wan", 4)
+        if (
+            use_router
+            and pick_address(addresses, "wan", 6)
+            and not pick_address(addresses, "lan", 4)
+        ):
+            # A shared-space Wi-Fi address is deliberately absent from the peer
+            # list. Check for a usable IPv4 router before choosing IPv6 alone.
+            try:
+                pool_upnp._route()
+            except (OSError, AttributeError, ValueError):
+                use_router = False
+        if use_router:
             if sharing and not relay:
                 raise ValueError("通过路由器提供发现服务并共享算力需要允许中继。")
             async with pool_upnp.mapping(prepare=prepare) as lease:
@@ -283,7 +299,9 @@ class SharePanel:
         addresses = local_addresses()
         ip = pick_address(addresses, "wan", 4) or pick_address(addresses, "wan")
         if not ip:
-            raise ValueError("未检测到公网网卡。若公网 IPv4 在自家路由器上，可选择 UPnP。")
+            raise ValueError(
+                "本机没有可直接使用的公网地址。若公网 IPv4 在自家路由器上，可选择 UPnP。"
+            )
         return await pool_node.serve(ip, allow_relay=allow_relay)
 
     def toggle_node(self):
@@ -529,7 +547,7 @@ class SharePanel:
             mode = "UPnP 临时映射已验证" if mapped else "已绑定公网网卡"
             self.node_message.set(f"{mode} · 外网可达性待验证 · 随共享停止")
         elif kind == "outbound":
-            self.node_message.set(f"{value} 正在主动连接已有节点。")
+            self.node_message.set(f"{value} 已切换为主动寻找 CC 节点。")
         elif kind == "offline":
             self.helper = self.seed = None
             self.node_message.set(f"{value} 本机发现服务已停止。")
