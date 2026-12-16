@@ -182,29 +182,39 @@ async def _service(start, upnp, relay, *, sharing=False):
         # Keep the bound socket until verification and removal have finished.
         addresses = local_addresses()
         use_router = upnp and not pick_address(addresses, "wan", 4)
-        if (
-            use_router
-            and pick_address(addresses, "wan", 6)
-            and not pick_address(addresses, "lan", 4)
-        ):
-            # A shared-space Wi-Fi address is deliberately absent from the peer
-            # list. Check for a usable IPv4 router before choosing IPv6 alone.
-            try:
-                pool_upnp._route()
-            except (OSError, AttributeError, ValueError):
-                use_router = False
-        if use_router:
-            if sharing and not relay:
+        ipv6 = pick_address(addresses, "wan", 6)
+        if use_router and sharing and not relay:
+            if not ipv6:
                 raise ValueError("通过路由器提供发现服务并共享算力需要允许中继。")
-            async with pool_upnp.mapping(prepare=prepare) as lease:
-                yield helper, lease
-        else:
+            use_router = False
+        if use_router:
+            # Shared-space IPv4 is deliberately absent from the peer list.
+            # Only fall back during setup, after the failed lease is gone.
             try:
-                helper = await start(allow_relay=relay)
-            except OSError:
-                raise ValueError("发现服务无法启动，请检查网卡和 UDP 47681 端口占用。") from None
-            sockets.push_async_callback(helper.close)
-            yield helper, None
+                lease = await sockets.enter_async_context(pool_upnp.mapping(prepare=prepare))
+            except pool_upnp.CleanupError:
+                raise
+            except pool_upnp.MappingError:
+                if not ipv6 or asyncio.current_task().cancelling():
+                    raise
+                await sockets.aclose()
+            else:
+                yield helper, lease
+                return
+        try:
+            helper = await start(allow_relay=relay)
+        except OSError:
+            raise ValueError("发现服务未能绑定本机地址和 UDP 47681，请确认端口可用。") from None
+        sockets.push_async_callback(helper.close)
+        yield helper, None
+
+
+def _service_mode(helper, mapped):
+    if mapped:
+        return "UPnP 临时映射已验证"
+    if ":" in helper.local_seed[0][0]:
+        return "已绑定公网 IPv6，对端也需要 IPv6"
+    return "已绑定公网网卡"
 
 
 def _check(parent, text, variable):
@@ -332,7 +342,7 @@ class SharePanel:
             self.helper, mapped, self.discovery = value
             self.seed = self.helper.local_seed
             self.hall.node_stop.configure(text="发现节点运行中  ·  停止")
-            self.mode = "UPnP 临时映射已验证" if mapped else "已绑定公网网卡"
+            self.mode = _service_mode(self.helper, mapped)
             self.volunteer_status.set(f"{self.mode}    ·    外网可达性待验证")
             if pool_exchange.valid_seed(self.helper.seed):
                 self.copy_btn.pack(side="left", padx=8)
@@ -544,7 +554,7 @@ class SharePanel:
         elif kind == "automatic":
             self.helper, mapped = value
             self.seed = self.helper.local_seed
-            mode = "UPnP 临时映射已验证" if mapped else "已绑定公网网卡"
+            mode = _service_mode(self.helper, mapped)
             self.node_message.set(f"{mode} · 外网可达性待验证 · 随共享停止")
         elif kind == "outbound":
             self.node_message.set(f"{value} 已切换为主动寻找 CC 节点。")

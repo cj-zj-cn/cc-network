@@ -572,8 +572,8 @@ def test_failed_volunteer_cleanup_does_not_suggest_retrying(windows, monkeypatch
     assert "清理" in note and "47681" in note and "开始共享" not in note
 
 
-@pytest.mark.parametrize("has_router", [True, False])
-async def test_public_ipv6_does_not_hide_shared_ipv4_router(monkeypatch, has_router):
+@pytest.mark.parametrize("case", ["mapped", "ipv6", "no_relay", "failed", "cleanup"])
+async def test_public_ipv6_does_not_hide_shared_ipv4_router(monkeypatch, case):
     from contextlib import asynccontextmanager
     from types import SimpleNamespace
     from unittest.mock import AsyncMock
@@ -582,32 +582,47 @@ async def test_public_ipv6_does_not_hide_shared_ipv4_router(monkeypatch, has_rou
     # The ordinary peer list deliberately excludes shared-space addresses.
     monkeypatch.setattr(hall_share, "local_addresses", lambda: ["2606:4700::1"])
 
-    def route():
-        if not has_router:
-            raise pool_upnp.MappingError("没有适合 UPnP 的 IPv4 网关")
-        return "100.64.7.8", "100.64.7.1"
-
     @asynccontextmanager
     async def mapping(*, prepare):
-        await prepare(route()[0], "1.1.1.1")
+        assert case != "no_relay"
+        if case == "ipv6":
+            raise pool_upnp.MappingError("没有适合 UPnP 的 IPv4 网关")
+        await prepare("100.64.7.8", "1.1.1.1")
+        if case == "failed":
+            raise pool_upnp.MappingError("路由器只支持永久映射")
+        if case == "cleanup":
+            raise pool_upnp.CleanupError("无法确认清理结果")
         yield lease
 
     helper = SimpleNamespace(close=AsyncMock())
+    direct = SimpleNamespace(close=AsyncMock())
     lease = object()
-    start = AsyncMock(return_value=helper)
+    start = AsyncMock(return_value=direct)
     serve = AsyncMock(return_value=helper)
     monkeypatch.setattr(pool_node, "serve", serve)
-    monkeypatch.setattr(pool_upnp, "_route", route)
     monkeypatch.setattr(pool_upnp, "mapping", mapping)
-    async with hall_share._service(start, True, True) as (node, mapped):
-        assert node is helper and mapped is (lease if has_router else None)
-    if has_router:
+    relay = case != "no_relay"
+    if case == "cleanup":
+        with pytest.raises(pool_upnp.CleanupError):
+            async with hall_share._service(start, True, relay, sharing=True):
+                pytest.fail("uncertain cleanup must not switch to a different listener")
+        start.assert_not_awaited()
+        helper.close.assert_awaited_once()
+        return
+    async with hall_share._service(start, True, relay, sharing=True) as (node, mapped):
+        assert node is (helper if case == "mapped" else direct)
+        assert mapped is (lease if case == "mapped" else None)
+        if case == "failed":
+            helper.close.assert_awaited_once()
+    if case == "mapped":
         start.assert_not_awaited()
         serve.assert_awaited_once_with("100.64.7.8", "1.1.1.1", allow_relay=True)
+        helper.close.assert_awaited_once()
     else:
-        start.assert_awaited_once_with(allow_relay=True)
-        serve.assert_not_awaited()
-    helper.close.assert_awaited_once()
+        start.assert_awaited_once_with(allow_relay=relay)
+        direct.close.assert_awaited_once()
+        if case != "failed":
+            serve.assert_not_awaited()
 
 
 def test_direct_ipv4_skips_router(windows, monkeypatch):
@@ -626,6 +641,32 @@ def test_direct_ipv4_skips_router(windows, monkeypatch):
     a.share.node_btn.invoke()
     wait(a, lambda: a.share.seed or not a.share.node)
     assert a.share.seed and "公网" in a.share.volunteer_status.get()
+
+
+def test_volunteer_reports_ipv6_after_failed_ipv4_mapping(windows, monkeypatch):
+    from contextlib import asynccontextmanager
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+    from mycellm.cluster import hall_share, pool_node, pool_upnp
+
+    @asynccontextmanager
+    async def unavailable(*, prepare):
+        raise pool_upnp.MappingError("SSDP 未发现服务")
+        yield
+
+    ip = "2606:4700::1"
+    seed = ((ip, 47681), b"a" * 32)
+    node = SimpleNamespace(local_seed=seed, seed=seed, close=AsyncMock(), exchange=None)
+    monkeypatch.setattr(hall_share, "local_addresses", lambda: [ip])
+    monkeypatch.setattr(pool_upnp, "mapping", unavailable)
+    monkeypatch.setattr(pool_node, "serve", AsyncMock(return_value=node))
+    app = windows(loaded=False)
+    app.navigate("share")
+    app.share.node_btn.invoke()
+    wait(app, lambda: app.share.seed or not app.share.node)
+    message = app.share.volunteer_status.get()
+    assert "公网 IPv6" in message and "外网可达性待验证" in message
+    assert "映射已验证" not in message
 
 
 def test_cancel_with_uncertain_cleanup_never_restarts_matching(windows, monkeypatch, workers):  # noqa: F811
