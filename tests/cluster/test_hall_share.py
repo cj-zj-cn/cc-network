@@ -300,6 +300,61 @@ def test_stopping_volunteer_ends_pending_match(windows, network, workers):  # no
     assert app.network.get() == "未共享" and not workers
 
 
+@pytest.mark.parametrize("standalone", [False, True])
+def test_discovery_crash_clears_verified_state_and_recovers(
+    windows,
+    monkeypatch,
+    standalone,
+    workers,  # noqa: F811
+):
+    from types import SimpleNamespace
+    from mycellm.cluster import hall_share, pool_node
+
+    own = (("127.0.0.2", 47681), b"a" * 32)
+    remote = (("127.0.0.1", 47681), b"b" * 32)
+    fail, closed = Event(), Event()
+
+    async def close():
+        closed.set()
+
+    async def serve(*args, **kwargs):
+        return SimpleNamespace(seed=own, local_seed=own, exchange=None, close=close)
+
+    async def probe(seed):
+        if fail.is_set():
+            fail.clear()
+            raise RuntimeError("private error details")
+        return []
+
+    async def register(*args):
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(hall_share, "local_addresses", lambda: ["8.8.8.8"])
+    monkeypatch.setattr(pool_node, "serve", serve)
+    monkeypatch.setattr(pool_discovery, "seeds", lambda: [remote])
+    monkeypatch.setattr(pool_discovery, "_match", register)
+    monkeypatch.setattr(pool_exchange, "probe", probe)
+    monkeypatch.setattr(pool_bootstrap, "_REFRESH", 0.05)
+    monkeypatch.setattr(pool_bootstrap, "_TICK", 0.02)
+    app = windows()
+    app.navigate("share")
+    if standalone:
+        app.share.node_btn.invoke()
+        wait(app, lambda: app.share.seed)
+    app.save_btn.invoke()
+    wait(app, lambda: "已验证" in app.share.progress.get())
+    fail.set()
+    wait(app, lambda: "重试" in app.share.progress.get(), 2)
+    assert app.network.get() == "发现中" and "private" not in app.share.progress.get()
+    if standalone:
+        assert "重试" in app.share.volunteer_status.get() and not app.share.discovery.snapshot()
+    wait(app, lambda: "已验证" in app.share.progress.get())
+    assert app.network.get() == "匹配中" and not workers and not closed.is_set()
+    app.close()
+    wait(app, lambda: not app.root.winfo_exists())
+    assert closed.is_set()
+
+
 def test_upnp_defaults_on_but_waits_for_click_and_releases_before_close(
     windows, monkeypatch, clipboard
 ):

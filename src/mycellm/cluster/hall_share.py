@@ -32,13 +32,29 @@ async def _discover(job, helper):
     def report(kind, message):
         job.emit(kind, (message, len(discovery.snapshot())))
 
+    async def supervise():
+        delay = 1
+        while True:
+            try:
+                await discovery.run()
+            except Exception:
+                # run() clears its snapshot and drains probes on exit. Reuse the
+                # same reader so matching can resume without disturbing a link.
+                if asyncio.current_task().cancelling():
+                    raise asyncio.CancelledError from None
+            job.emit("discovery", ("CC 节点发现暂时中断，将自动重试。", 0))
+            await asyncio.sleep(delay)
+            delay = min(delay * 2, 10)
+
     discovery = pool_bootstrap.Discovery(helper, report)
-    task = asyncio.create_task(discovery.run())
+    task = asyncio.create_task(supervise())
     try:
         yield discovery
     finally:
         task.cancel()
-        await asyncio.gather(task, return_exceptions=True)
+        await asyncio.wait([task])
+        if not task.cancelled():
+            task.result()
 
 
 async def _contribute(job, model, percent, relay, seed, auto, discovery):
