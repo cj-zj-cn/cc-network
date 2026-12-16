@@ -1,12 +1,22 @@
 """Exercise the actual hall controls, socket lifecycle and dual consent on Windows."""
 
+import asyncio
 import gc
+import json
 import sys
 import time
+from threading import Event
 
 import pytest
 
-from mycellm.cluster import hall_local, hall_ui, runtime
+from mycellm.cluster import (
+    hall_local,
+    hall_ui,
+    pool_bootstrap,
+    pool_discovery,
+    pool_exchange,
+    runtime,
+)
 from tests.cluster.test_engine import gguf
 from tests.cluster.test_paired import workers  # noqa: F401
 
@@ -19,6 +29,23 @@ def wait(app, predicate, seconds=9):
         app.root.update()
         assert time.monotonic() < deadline, app.status.get()
         time.sleep(0.01)
+
+
+def visible(container):
+    for child in container.winfo_children():
+        if child.winfo_manager():
+            yield child
+            yield from visible(child)
+
+
+@pytest.fixture
+def clipboard(monkeypatch):
+    import tkinter as tk
+
+    contents = []
+    monkeypatch.setattr(tk.Misc, "clipboard_clear", lambda self: contents.clear())
+    monkeypatch.setattr(tk.Misc, "clipboard_append", lambda self, text: contents.append(text))
+    return contents
 
 
 @pytest.fixture(scope="module")
@@ -34,13 +61,20 @@ def root():
 
 
 @pytest.fixture
-def windows(root, monkeypatch, tmp_path):
+def windows(root, monkeypatch, tmp_path, clipboard):
     import tkinter as tk
     from mycellm.cluster import hall_share, pool_upnp
 
     def no_router(**kwargs):
         raise AssertionError("No router access allowed during UI tests")
 
+    async def empty_manifest():
+        return []
+
+    monkeypatch.setattr(pool_bootstrap, "_download", empty_manifest)
+    monkeypatch.setattr(pool_discovery, "seeds", lambda: [])
+    monkeypatch.setattr(pool_exchange, "scope", lambda ip: "wan" if ip == "127.0.0.1" else "")
+    monkeypatch.setattr(pool_discovery, "local_seed", lambda node: node[0][0] == "127.0.0.1")
     monkeypatch.setattr(hall_share, "local_addresses", lambda: [])
     monkeypatch.setattr(pool_upnp, "mapping", no_router)
 
@@ -85,31 +119,51 @@ def test_start_redirects_to_model_then_checks_budget_before_listening(windows):
     assert not small.share.job and "显存" in small.status.get()
 
 
+@pytest.mark.parametrize("offline", [False, True])
 def test_empty_seed_list_shows_real_network_state_without_exposing_codes(
     windows,
     monkeypatch,
+    offline,
     workers,  # noqa: F811
 ):
     import tkinter as tk
-    from mycellm.cluster import pool_discovery
 
-    monkeypatch.setattr(pool_discovery, "seeds", lambda: [])
+    downloads = []
+
+    async def download():
+        downloads.append(True)
+        if offline:
+            raise OSError
+        return []
+
+    monkeypatch.setattr(pool_bootstrap, "_download", download)
+    monkeypatch.setattr(pool_bootstrap, "_GITHUB_RETRY", 0.01)
+    monkeypatch.setattr(pool_bootstrap, "_TICK", 0.01)
     app = windows()
+    app.navigate("share")
     app.share.upnp.set(False)
+    assert not downloads
+    assert not any(
+        isinstance(w, tk.Button) and "导出" in w["text"] for w in visible(app.share.page)
+    )
     app.save_btn.invoke()
-    wait(app, lambda: not app.share.job)
-    assert "发现节点" in app.status.get()
+    wait(
+        app,
+        lambda: (len(downloads) >= 2 and "GitHub" in app.share.progress.get()) or not app.share.job,
+    )
+    assert app.share.job and len(downloads) >= 2
+    progress = app.share.progress.get()
+    assert "GitHub" in progress and "重试" in progress
+    assert ("无法读取" if offline else "为空") in progress
+    assert app.network.get() == "发现中"
     assert not app.share.ready and not workers
     assert app.share.prompt not in app.share.page.pack_slaves()
     assert app.share.send_btn["state"] == "disabled"
 
-    def visible(container):
-        for child in container.winfo_children():
-            if child.winfo_manager():
-                yield child
-                yield from visible(child)
-
     assert not any(isinstance(w, tk.Entry) for w in visible(app.share.page))
+    app.save_btn.invoke()
+    wait(app, lambda: not app.share.job)
+    assert app.network.get() == "未共享"
 
 
 @pytest.fixture
@@ -130,11 +184,12 @@ def network(windows, monkeypatch):
 
 
 def contribute(app, helper, monkeypatch):
-    # Only the test fixture supplies local endpoints. Production manifests are WAN-only.
-    from mycellm.cluster import pool_discovery
+    seed = helper.share.seed
 
-    monkeypatch.setattr(pool_discovery, "seeds", lambda: [helper.share.seed])
-    monkeypatch.setattr(pool_discovery, "local_seed", lambda node: node == helper.share.seed)
+    async def download():
+        return [seed]
+
+    monkeypatch.setattr(pool_bootstrap, "_download", download)
     app.share.upnp.set(False)
     app.save_btn.invoke()
     assert app.save_btn["text"] == "停止共享"
@@ -142,13 +197,17 @@ def contribute(app, helper, monkeypatch):
 
 def test_one_click_hall_to_hall_ask_and_revoke(windows, network, monkeypatch, workers):  # noqa: F811
     a, b = windows(), windows()
-    contribute(a, network, monkeypatch)
+    monkeypatch.setattr(pool_bootstrap, "_GITHUB_RETRY", 0.05)
+    a.share.upnp.set(False)
+    a.save_btn.invoke()
     assert hall_ui.Preferences.load(a.profile).percent == 80
-    wait(a, lambda: "等待" in a.share.progress.get())
-    assert not workers and not a.share.ready
+    wait(a, lambda: "清单为空" in a.share.progress.get() or not a.share.job)
+    assert a.share.job and not workers and not a.share.ready
     contribute(b, network, monkeypatch)
     wait(a, lambda: a.share.ready and b.share.ready)
     assert set(workers) == {"head", "tail"}
+    a.share.handle("discovery", ("GitHub 首批节点清单为空，将自动重试。", 0))
+    assert "试算通过" in a.share.progress.get() and a.network.get() == "共享中"
     for app in (a, b):
         assert app.share.loaded == 1
         assert app.share.send_btn["state"] == "normal"
@@ -159,6 +218,7 @@ def test_one_click_hall_to_hall_ask_and_revoke(windows, network, monkeypatch, wo
     a.save_btn.invoke()
     wait(a, lambda: not a.share.job and not b.share.job)
     assert not a.share.ready and not b.share.ready
+    assert "中断" in b.share.progress.get() and b.network.get() == "未共享"
     assert all(worker.closed.is_set() for worker in workers.values())
     assert a.save_btn["text"] == "开始共享"
     assert "CC-" not in a.profile.read_text(encoding="utf8")
@@ -190,10 +250,13 @@ def test_quota_keeps_last_local_answer_and_releases_workers(windows, network, mo
 def test_close_cancels_matching(windows, network, monkeypatch, workers):  # noqa: F811
     app = windows()
     contribute(app, network, monkeypatch)
-    wait(app, lambda: "等待" in app.share.progress.get())
+    wait(app, lambda: "已验证" in app.share.progress.get() or not app.share.job)
+    assert "等待" in app.share.progress.get() and app.network.get() == "匹配中"
+    wait(app, lambda: network.share.helper.pair_count == 1)
     app.close()
     wait(app, lambda: not app.root.winfo_exists())
     assert not app.share.job and not workers
+    wait(network, lambda: network.share.helper.pair_count == 0)
 
 
 def test_different_model_never_matches(windows, network, monkeypatch, workers):  # noqa: F811
@@ -224,20 +287,47 @@ def test_volunteer_and_one_peer_can_share(windows, network, monkeypatch, workers
     assert a.share.node and all(w.closed.is_set() for w in workers.values())
 
 
-def test_upnp_defaults_on_but_waits_for_click_and_releases_before_close(windows, monkeypatch):
+def test_stopping_volunteer_ends_pending_match(windows, network, workers):  # noqa: F811
+    app, peer = network, windows()
+    app.select(peer.selected)
+    app.gpu = peer.gpu
+    app.percent.set(80)
+    app.save_btn.invoke()
+    wait(app, lambda: app.share.helper.pair_count == 1 and "清单为空" in app.share.progress.get())
+    assert "清单为空" in app.share.progress.get() and app.network.get() == "发现中"
+    app.node_stop.invoke()
+    wait(app, lambda: not app.share.node and not app.share.job)
+    assert app.network.get() == "未共享" and not workers
+
+
+def test_upnp_defaults_on_but_waits_for_click_and_releases_before_close(
+    windows, monkeypatch, clipboard
+):
     from contextlib import asynccontextmanager
     from types import SimpleNamespace
-    from mycellm.cluster import pool_node, pool_upnp
+    from mycellm.cluster import peer_wire, pool_node, pool_upnp
 
     events = []
 
     async def close():
         events.append("closed")
 
+    async def download():
+        events.append("query")
+        try:
+            await asyncio.Event().wait()
+        finally:
+            events.append("cancelled")
+
     async def serve(bind, advertised, *, allow_relay):
         assert (bind, advertised, allow_relay) == ("192.168.0.1", "8.8.8.8", True)
         events.append("bound")
-        return SimpleNamespace(local_seed=(("192.168.0.1", 47681), b"s" * 32), close=close)
+        return SimpleNamespace(
+            local_seed=((bind, 47681), b"s" * 32),
+            seed=((advertised, 47681), b"s" * 32),
+            exchange=None,
+            close=close,
+        )
 
     @asynccontextmanager
     async def mapping(*, prepare):
@@ -250,18 +340,29 @@ def test_upnp_defaults_on_but_waits_for_click_and_releases_before_close(windows,
 
     monkeypatch.setattr(pool_upnp, "mapping", mapping)
     monkeypatch.setattr(pool_node, "serve", serve)
+    monkeypatch.setattr(pool_bootstrap, "_download", download)
+    monkeypatch.setattr(pool_exchange, "scope", peer_wire.scope)
     app = windows(loaded=False)
     app.navigate("share")
     assert app.share.upnp.get() and not events
     app.share.node_btn.invoke()
-    wait(app, lambda: app.share.seed or not app.share.node)
-    assert app.share.seed and events == ["bound", "mapped"]
+    wait(app, lambda: app.share.seed and "query" in events or not app.share.node)
+    assert app.share.seed and events == ["bound", "mapped", "query"]
+    assert not clipboard and app.share.copy_btn.winfo_manager()
+    app.share.copy_btn.invoke()
+    assert len(clipboard) == 1 and json.loads(clipboard[0]) == {
+        "ip": "8.8.8.8",
+        "port": 47681,
+        "sha256": "73" * 32,
+    }
     app.share.node_btn.invoke()
+    assert not app.share.copy_btn.winfo_manager()
     wait(app, lambda: not app.share.node)
-    assert events == ["bound", "mapped", "released", "closed"]
+    assert events == ["bound", "mapped", "query", "cancelled", "released", "closed"]
 
 
-def test_mapped_local_contributor_needs_relay_consent(windows):
+def test_mapped_local_contributor_needs_relay_consent(windows, monkeypatch):
+    monkeypatch.setattr(pool_discovery, "local_seed", lambda node: True)
     app = windows()
     app.navigate("share")
     app.share.seed = (("192.168.0.1", 47681), b"s" * 32)
@@ -279,7 +380,12 @@ def test_mapping_cleanup_error_reaches_operator(windows, monkeypatch):
         pass
 
     async def serve(*args, **kwargs):
-        return SimpleNamespace(local_seed=(("192.168.0.1", 47681), b"s" * 32), close=close)
+        return SimpleNamespace(
+            local_seed=(("192.168.0.1", 47681), b"s" * 32),
+            seed=(("8.8.8.8", 47681), b"s" * 32),
+            exchange=None,
+            close=close,
+        )
 
     @asynccontextmanager
     async def mapping(*, prepare):
@@ -303,7 +409,7 @@ def test_mapping_cleanup_error_reaches_operator(windows, monkeypatch):
 
 def test_auto_node_lives_only_while_sharing(windows, monkeypatch, workers):  # noqa: F811
     from contextlib import asynccontextmanager
-    from mycellm.cluster import pool_discovery, pool_node, pool_upnp
+    from mycellm.cluster import pool_node, pool_upnp
 
     events = []
     original = pool_node.serve
@@ -322,13 +428,19 @@ def test_auto_node_lives_only_while_sharing(windows, monkeypatch, workers):  # n
 
     monkeypatch.setattr(pool_upnp, "mapping", mapping)
     monkeypatch.setattr(pool_node, "serve", serve)
-    monkeypatch.setattr(pool_discovery, "seeds", lambda: [])
-    monkeypatch.setattr(pool_discovery, "local_seed", lambda node: True)
     a, b = windows(), windows()
     assert a.share.upnp.get() and not events
     a.save_btn.invoke()
-    wait(a, lambda: a.share.helper and a.share.helper.pair_count == 1)
-    assert a.share.live_export.winfo_manager() and "导出" in a.share.node_message.get()
+    wait(
+        a,
+        lambda: (
+            a.share.helper
+            and a.share.helper.pair_count == 1
+            and "清单为空" in a.share.progress.get()
+        ),
+    )
+    assert "清单为空" in a.share.progress.get() and a.network.get() == "发现中"
+    assert not a.share.copy_btn.winfo_manager()
     assert a.public_btn["state"] == "disabled"
     assert events == ["prepared"]
     contribute(b, a, monkeypatch)
@@ -364,7 +476,7 @@ def test_upnp_failure_still_joins_through_published_node(windows, network, monke
 
 def test_upnp_diagnosis_without_seed_or_manual_start(windows, monkeypatch, workers):  # noqa: F811
     from contextlib import asynccontextmanager
-    from mycellm.cluster import pool_upnp, pool_discovery
+    from mycellm.cluster import pool_upnp
 
     @asynccontextmanager
     async def fail(*, prepare):
@@ -372,12 +484,14 @@ def test_upnp_diagnosis_without_seed_or_manual_start(windows, monkeypatch, worke
         yield
 
     monkeypatch.setattr(pool_upnp, "mapping", fail)
-    monkeypatch.setattr(pool_discovery, "seeds", lambda: [])
     a = windows()
     a.save_btn.invoke()
-    wait(a, lambda: not a.share.job)
-    assert "永久映射" in a.share.detail.get() and "联网版" in a.share.detail.get()
+    wait(a, lambda: "清单为空" in a.share.progress.get() or not a.share.job)
+    assert a.share.job and "永久映射" in a.share.node_message.get()
+    assert "主动" in a.share.node_message.get()
     assert not a.share.ready and not workers
+    a.save_btn.invoke()
+    wait(a, lambda: not a.share.job)
     a.share.node_btn.invoke()
     wait(a, lambda: not a.share.node)
     assert "永久映射" in a.share.volunteer_status.get()
@@ -402,10 +516,8 @@ def test_direct_ipv4_skips_router(windows, monkeypatch):
 
 
 def test_cancel_with_uncertain_cleanup_never_restarts_matching(windows, monkeypatch, workers):  # noqa: F811
-    import asyncio
     from contextlib import asynccontextmanager
-    from threading import Event
-    from mycellm.cluster import pool_upnp, pool_discovery
+    from mycellm.cluster import pool_upnp
 
     entered, matched = Event(), Event()
 
@@ -422,8 +534,7 @@ def test_cancel_with_uncertain_cleanup_never_restarts_matching(windows, monkeypa
         matched.set()
         raise AssertionError
 
-    monkeypatch.setattr(pool_discovery, "seeds", lambda: [object()])
-    monkeypatch.setattr(pool_discovery, "find", find)
+    monkeypatch.setattr(pool_discovery, "find_live", find)
     monkeypatch.setattr(pool_upnp, "mapping", mapping)
     a = windows()
     a.save_btn.invoke()
@@ -434,9 +545,63 @@ def test_cancel_with_uncertain_cleanup_never_restarts_matching(windows, monkeypa
     assert not matched.is_set()
 
 
+def test_failed_renewal_stops_pending_discovery_and_keeps_cleanup_warning(
+    windows,
+    monkeypatch,
+    workers,  # noqa: F811
+):
+    from contextlib import asynccontextmanager
+    from types import SimpleNamespace
+    from mycellm.cluster import hall_share, pool_node, pool_upnp
+
+    events = []
+    seed = (("127.0.0.1", 47681), b"s" * 32)
+
+    async def close():
+        events.append("closed")
+
+    async def serve(*args, **kwargs):
+        return SimpleNamespace(local_seed=seed, seed=seed, exchange=None, close=close)
+
+    async def query():
+        try:
+            await asyncio.Event().wait()
+        finally:
+            events.append("query cancelled")
+
+    async def register(*args):
+        try:
+            await asyncio.Event().wait()
+        finally:
+            events.append("registration cancelled")
+
+    async def renew():
+        raise pool_upnp.MappingError("续租失败")
+
+    @asynccontextmanager
+    async def mapping(*, prepare):
+        await prepare("192.168.0.1", "8.8.8.8")
+        try:
+            yield SimpleNamespace(renew=renew)
+        finally:
+            events.append("release")
+            raise pool_upnp.CleanupError("请检查原路由器的 UDP 47681 规则")
+
+    monkeypatch.setattr(pool_upnp, "mapping", mapping)
+    monkeypatch.setattr(pool_node, "serve", serve)
+    monkeypatch.setattr(pool_bootstrap, "_download", query)
+    monkeypatch.setattr(pool_discovery, "_match", register)
+    monkeypatch.setattr(hall_share, "_RENEW_INTERVAL", 0.05)
+    app = windows()
+    app.save_btn.invoke()
+    wait(app, lambda: not app.share.job)
+    assert "47681" in app.share.detail.get()
+    assert events == ["registration cancelled", "query cancelled", "release", "closed"]
+    assert not workers and not app.share.helper
+
+
 @pytest.mark.parametrize("cleanup_failure", [False, True])
 async def test_renewal_failure_preserves_independent_link(monkeypatch, cleanup_failure):
-    import asyncio
     from types import SimpleNamespace
     from contextlib import AsyncExitStack
     from mycellm.cluster import hall_share, pool_upnp
@@ -457,7 +622,7 @@ async def test_renewal_failure_preserves_independent_link(monkeypatch, cleanup_f
             raise pool_upnp.CleanupError("请检查 UDP 47681")
 
     monkeypatch.setattr(hall_share, "_RENEW_INTERVAL", 0.01)
-    job = SimpleNamespace(emit=lambda kind, value: notices.append((kind, value)))
+    job = SimpleNamespace(session=object(), emit=lambda kind, value: notices.append((kind, value)))
     async with AsyncExitStack() as stack:
         stack.callback(release)
         await hall_share._supervise(SimpleNamespace(renew=renew), session(), job, stack)
@@ -466,7 +631,6 @@ async def test_renewal_failure_preserves_independent_link(monkeypatch, cleanup_f
 
 
 async def test_stop_during_failed_renewal_always_cancels_link(monkeypatch):
-    import asyncio
     from types import SimpleNamespace
     from contextlib import AsyncExitStack
     from mycellm.cluster import hall_share, pool_upnp

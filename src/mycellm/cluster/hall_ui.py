@@ -842,10 +842,7 @@ class Hall:
         self.timer = self.root.after(60, self._drain)
 
     def _finish(self, key, ok, result):
-        if key == "export":
-            self.share.enable_export(bool(self.share.seed))
-            self.status.set("联网版已导出，包含本机公网节点信息。" if ok else f"导出失败，{result}")
-        elif key == "probe":
+        if key == "probe":
             self.gpu = result if ok else None
             self.hardware.set(
                 self.gpu.name
@@ -907,9 +904,7 @@ class Hall:
             self.probe()
 
     def _cleanup_pending(self):
-        return (
-            self.share.job or self.share.node or self.running.intersection({"download", "export"})
-        )
+        return self.share.job or self.share.node or "download" in self.running
 
     def close(self):
         self.stopping.set()

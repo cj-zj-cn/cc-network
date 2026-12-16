@@ -17,7 +17,10 @@ from mycellm.cluster import (
     hall_share,
     hall_ui,
     peer,
+    pool_bootstrap,
     pool_discovery,
+    pool_exchange,
+    pool_upnp,
     runtime,
 )
 from mycellm.cluster.hall_catalog import _QWEN_3B
@@ -56,7 +59,7 @@ def exercise(root, model, gpu, route):
         # The first computer volunteers as a discovery node and also shares.
         a.share.node_btn.invoke()
         wait(lambda: a.share.seed, 10)
-        with patch.object(pool_discovery, "seeds", return_value=[a.share.seed]):
+        with patch.object(pool_bootstrap, "_download", return_value=[a.share.seed]):
             a.save_btn.invoke()
             b.save_btn.invoke()
             wait(lambda: a.share.ready and b.share.ready)
@@ -118,6 +121,14 @@ def main():
             )
             sandbox.enter_context(
                 patch.object(pool_discovery, "local_seed", lambda n: n[0][0] == "127.0.0.1")
+            )
+            sandbox.enter_context(patch.object(pool_discovery, "seeds", return_value=[]))
+            sandbox.enter_context(patch.object(pool_bootstrap, "_download", return_value=[]))
+            sandbox.enter_context(
+                patch.object(pool_exchange, "scope", lambda ip: "wan" if ip == "127.0.0.1" else "")
+            )
+            sandbox.enter_context(
+                patch.object(pool_upnp, "mapping", side_effect=AssertionError("UPnP disabled"))
             )
             for route in ("punch", "relay"):
                 if route == "relay":

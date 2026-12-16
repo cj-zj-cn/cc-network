@@ -4,12 +4,20 @@ from __future__ import annotations
 
 import asyncio
 from contextlib import AsyncExitStack, asynccontextmanager
-from pathlib import Path
+import json
 from time import monotonic
 import tkinter as tk
-from tkinter import filedialog
 
-from . import desktop_settings, hall_local, pool_discovery, pool_node, pool_upnp, runtime
+from . import (
+    desktop_settings,
+    hall_local,
+    pool_bootstrap,
+    pool_discovery,
+    pool_exchange,
+    pool_node,
+    pool_upnp,
+    runtime,
+)
 from .hall_widgets import FONT, INK, MINT, MUTED, PALE, PAPER, TEAL, action, box, label
 from .paired import Paired
 from .paired_ui import _Activity, _ROUTES
@@ -19,24 +27,35 @@ from .peer_addresses import local_addresses, pick_address
 _RENEW_INTERVAL = 240
 
 
-async def _contribute(job, model, percent, relay, seed, auto):
+@asynccontextmanager
+async def _discover(job, helper):
+    def report(kind, message):
+        job.emit(kind, (message, len(discovery.snapshot())))
+
+    discovery = pool_bootstrap.Discovery(helper, report)
+    task = asyncio.create_task(discovery.run())
     try:
-        await _share(job, model, percent, relay, seed, auto)
+        yield discovery
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+
+async def _contribute(job, model, percent, relay, seed, auto, discovery):
+    try:
+        await _share(job, model, percent, relay, seed, auto, discovery)
     except pool_upnp.MappingError as exc:
         raise ValueError(str(exc)) from None
 
 
-async def _share(job, model, percent, relay, seed, auto):
-    published = pool_discovery.seeds()
-    if not published and not seed and not auto:
-        raise ValueError("此版本没有 CC 发现节点。请使用联网版，或允许共享时提供发现服务。")
+async def _share(job, model, percent, relay, seed, auto, discovery):
     gpu = await runtime.probe(desktop_settings.runtime_dir())
     capacity = hall_local.capacity(model, gpu.free_bytes, percent) if gpu else 0
     if not capacity or gpu.device != "Vulkan0":
         raise ValueError("显存预算不足一层，或未检测到 Vulkan 显卡。请调整后重试。")
 
     async with AsyncExitStack() as resources:
-        lease = None
+        helper = lease = None
         if auto and not seed:
             job.emit("checking")
             try:
@@ -48,21 +67,25 @@ async def _share(job, model, percent, relay, seed, auto):
             except ValueError as exc:
                 if job.stopping.is_set() or asyncio.current_task().cancelling():
                     raise asyncio.CancelledError from None
-                if not published:
-                    raise ValueError(f"{exc} 暂无发现节点，请使用联网版。") from None
                 job.emit("outbound", str(exc))
             else:
                 seed = helper.local_seed
-                job.emit("automatic", (helper, not published, lease is not None))
+                job.emit("automatic", (helper, lease is not None))
         if job.stopping.is_set():
             return
-        nodes = pool_discovery.combine(published, seed)
+        # A standalone service owns its socket and discovery on a separate loop.
+        # Matching only reads snapshots and uses the immutable local seed.
+        if discovery is None:
+            discovery = await resources.enter_async_context(_discover(job, helper))
         job.emit("capacity", capacity)
-        await _supervise(lease, _match(job, model, percent, relay, nodes, capacity), job, resources)
+        activity = _match(job, model, percent, relay, discovery, seed, capacity)
+        await _supervise(lease, activity, job, resources)
 
 
-async def _match(job, model, percent, relay, nodes, capacity):
-    link, side = await pool_discovery.find(nodes, model.digest, model.layers, capacity, relay)
+async def _match(job, model, percent, relay, discovery, seed, capacity):
+    link, side = await pool_discovery.find_live(
+        discovery, seed, model.digest, model.layers, capacity, relay
+    )
     try:
         job.session = Paired.pool(link, side, job.emit, model, percent)
         route = f"{_ROUTES[link.route]}   ·   握手往返 {link.rtt_ms:.0f} ms"
@@ -76,8 +99,11 @@ async def _match(job, model, percent, relay, nodes, capacity):
 
 async def _volunteer(job, start, upnp, relay):
     try:
-        async with _service(start, upnp, relay) as (helper, lease):
-            job.emit("online", (helper, lease is not None))
+        async with (
+            _service(start, upnp, relay) as (helper, lease),
+            _discover(job, helper) as discovery,
+        ):
+            job.emit("online", (helper, lease is not None, discovery))
             while True:
                 await asyncio.sleep(_RENEW_INTERVAL)
                 if lease:
@@ -100,6 +126,10 @@ async def _supervise(lease, activity, job, resources):
             except pool_upnp.MappingError as exc:
                 if asyncio.current_task().cancelling():
                     raise asyncio.CancelledError from None
+                if job.session is None:
+                    # Retire pending registrations before discovery and the lease.
+                    # The outer stack propagates any more serious cleanup warning.
+                    raise
                 # An existing direct link or another relay can outlive our listener.
                 message = str(exc)
                 try:
@@ -165,7 +195,8 @@ class SharePanel:
         self.hall = hall
         self.job = self.model = self.last_answer = None
         self.node = self.helper = self.seed = None
-        self.busy = self.ready = False
+        self.discovery = self.last_discovery = None
+        self.waiting = self.busy = self.ready = False
         self.loaded = 0
         self.page = area = box(hall.content, padx=20, pady=15)
         self.title = tk.StringVar(area)
@@ -185,6 +216,7 @@ class SharePanel:
         self.body = box(area)
         self.body.pack(fill="both", expand=True, pady=(12, 0))
         self._settings()
+        self._waiting()
         self._chat()
         self.send_btn.configure(state="disabled")
 
@@ -193,7 +225,7 @@ class SharePanel:
         label(area, "加入同一模型的公共算力池", 16, INK, True).pack(anchor="w")
         label(
             area,
-            "客户端按模型摘要和可承担层数寻找在线设备，优先直连。双方显存充足并通过联合试算后即可提问。",
+            "大家使用同一个客户端。开始共享后自动寻找 CC 节点，按模型摘要和显存匹配伙伴，优先直连。",
             13,
             MUTED,
             wraplength=520,
@@ -216,7 +248,7 @@ class SharePanel:
         )
         label(
             volunteer,
-            "使用 UDP 47681，为各模型匹配节点。允许中继时最多同时 8 对，每对限 256 MiB。导出联网版会包含本机公网地址及节点公钥摘要。",
+            "为各模型提供匹配。中继最多 8 对，每对限 256 MiB。志愿者可复制公网 IP、UDP 47681 和公钥摘要，手动交给维护者审核。客户端不会自动提交。",
             12,
             MUTED,
             wraplength=490,
@@ -228,9 +260,7 @@ class SharePanel:
         row.pack(fill="x", pady=(4, 0))
         self.node_btn = action(row, "启动发现节点", self.toggle_node, pady=5)
         self.node_btn.pack(side="left")
-        self.export_btn = action(row, "导出联网版客户端", self.export, pady=5)
-        self.export_btn.pack(side="left", padx=8)
-        self.export_btn.configure(state="disabled")
+        self.copy_btn = action(row, "复制公开种子条目", self.copy_seed, pady=5)
 
     @staticmethod
     async def start_node(*, allow_relay):
@@ -244,9 +274,13 @@ class SharePanel:
         if self.node:
             self.node_btn.configure(state="disabled")
             self.hall.node_stop.configure(state="disabled", text="正在停止发现服务…")
-            self.export_btn.configure(state="disabled")
+            self.copy_btn.pack_forget()
             self.volunteer_status.set("正在停止发现服务…")
+            if self.waiting:
+                self.stop()
             self.node.stop()
+            return
+        if self.job or self.hall.stopping.is_set():
             return
         self.volunteer_status.set("正在检查公网连接…")
         self.map_btn.configure(state="disabled")
@@ -261,60 +295,69 @@ class SharePanel:
 
     def handle_node(self, kind, value):
         if kind == "online" and not self.node.stopping.is_set():
-            self.helper, mapped = value
+            self.helper, mapped, self.discovery = value
             self.seed = self.helper.local_seed
             self.hall.node_stop.configure(text="发现节点运行中  ·  停止")
-            mode = "UPnP 临时映射已验证" if mapped else "已绑定公网网卡"
-            self.volunteer_status.set(f"{mode}    ·    外网可达性待其他设备验证")
-            self.enable_export(True)
+            self.mode = "UPnP 临时映射已验证" if mapped else "已绑定公网网卡"
+            self.volunteer_status.set(f"{self.mode}    ·    外网可达性待验证")
+            if pool_exchange.valid_seed(self.helper.seed):
+                self.copy_btn.pack(side="left", padx=8)
+        elif kind == "discovery" and not self.node.stopping.is_set():
+            self.last_discovery = value
+            message, count = value
+            note = f"已验证 {count} 个 CC 节点" if count else message
+            self.volunteer_status.set(f"{self.mode} · 外网可达性待验证\n{note}")
+            if self.waiting:
+                self.handle(kind, value)
         elif kind == "end":
+            if self.waiting:
+                self.stop()
             self.node = self.helper = self.seed = None
+            self.discovery = self.last_discovery = None
             self.hall.node_stop.pack_forget()
             self.node_btn.configure(state="normal", text="启动发现节点")
             self._network_controls(bool(self.job))
-            self.enable_export(False)
+            self.copy_btn.pack_forget()
             self.volunteer_status.set(value or "发现服务已停止")
+            if self.job:
+                self.node_message.set(value or "本机发现服务已停止。")
             if value:
                 self.hall.status.set(value)
-
-    def enable_export(self, enabled):
-        state = "normal" if enabled and "export" not in self.hall.running else "disabled"
-        self.export_btn.configure(state=state)
-        self.live_export.configure(state=state)
-        if enabled:
-            self.live_export.pack(side="right", padx=(8, 0))
-        else:
-            self.live_export.pack_forget()
 
     def _network_controls(self, locked):
         for control in (self.map_btn, self.hall.public_btn, self.allow_relay):
             control.configure(state="disabled" if locked else "normal")
 
-    def export(self):
-        if self.helper is None or "export" in self.hall.running:
+    def copy_seed(self):
+        if not self.node or self.node.stopping.is_set() or not self.helper:
             return
-        path = filedialog.asksaveasfilename(
-            parent=self.hall.root,
-            title="联网版含此节点公网地址，请另存为新文件",
-            defaultextension=".zip",
-            initialfile="CC-Network-Windows-x64.zip",
-            filetypes=[("ZIP", "*.zip")],
-        )
-        if not path:
-            return
-        from .pool_package import build
-
         seed = self.helper.seed
-        self.enable_export(False)
-        self.hall.status.set("正在打包客户端和公共节点信息，不包含模型文件或设备私钥…")
-        self.hall._run("export", lambda emit: build(Path(path), seed))
+        if not pool_exchange.valid_seed(seed):
+            return
+        (ip, port), pin = seed
+        entry = json.dumps({"ip": ip, "port": port, "sha256": pin.hex()})
+        try:
+            self.hall.root.clipboard_clear()
+            self.hall.root.clipboard_append(entry)
+        except tk.TclError:
+            self.hall.status.set("无法写入剪贴板，请稍后重试。")
+        else:
+            self.hall.status.set("已复制公网 IP、UDP 端口和公钥摘要。仅在愿意公开时交给维护者。")
+
+    def _waiting(self):
+        self.pending = area = box(self.body)
+        label(area, self.node_message, 13, TEAL, wraplength=510).pack(fill="x", pady=(0, 14))
+        for title, detail in (
+            ("寻找 CC 节点", "先验证已知地址。没有可用节点时，自动读取 GitHub 公开清单。"),
+            ("匹配同一模型", "本次等待最长 10 分钟。双方各承担至少一层，合计需覆盖全部层。"),
+            ("联合试算", "核对模型文件和可用显存，加载分配的层。试算通过后就能提问。"),
+        ):
+            label(area, title, 15, INK, True).pack(fill="x")
+            label(area, detail, 13, MUTED, wraplength=510).pack(fill="x", pady=(4, 16))
 
     def _chat(self):
         self.chat = area = box(self.body)
-        node = box(area)
-        node.pack(fill="x", pady=(0, 6))
-        self.live_export = action(node, "导出联网版", self.export, pady=4, padx=8)
-        label(node, self.node_message, 12, TEAL, wraplength=390).pack(side="left", fill="x")
+        label(area, self.node_message, 12, TEAL, wraplength=510).pack(fill="x", pady=(0, 6))
         label(
             area, "双方轮流提问    ·    单轮上下文 2048    ·    最多生成 256 个词元", 13, MUTED
         ).pack(anchor="w")
@@ -365,7 +408,12 @@ class SharePanel:
                 "通过路由器映射的电脑同时贡献算力时需允许中继，请先停止发现服务并重新选择。"
             )
             return
-        if app.chat_job or app.importing or app.downloading or (self.node and not self.seed):
+        if (
+            app.chat_job
+            or app.importing
+            or app.downloading
+            or (self.node and (not self.seed or self.node.stopping.is_set()))
+        ):
             app.status.set("请先完成当前任务，再开始共享。")
             return
         if not app.selected.model:
@@ -386,8 +434,9 @@ class SharePanel:
         self.model = app.selected.model
         self._lock(True)
         self._write("")
-        self._display(self.chat)
-        self.node_message.set("正在使用已启动的发现服务" if self.seed else "正在主动连接公共节点…")
+        self.waiting = True
+        self._display(self.pending)
+        self.node_message.set("正在使用已启动的发现服务" if self.seed else "主动连接公共节点")
         self.prompt.configure(state="disabled")
         self.send_btn.configure(state="disabled")
         self.progress.set("正在查找公共发现节点…")
@@ -402,6 +451,7 @@ class SharePanel:
             self.relay.get(),
             self.seed,
             self.upnp.get(),
+            self.discovery,
         )
 
     def _lock(self, active):
@@ -425,11 +475,9 @@ class SharePanel:
 
     def stop(self):
         self.hall.save_btn.configure(state="disabled")
-        if not self.node:
-            self.enable_export(False)
         self.hall.status.set("正在关闭连接并释放资源…")
         self.progress.set("正在停止…")
-        self.ready = False
+        self.waiting = self.ready = False
         self.send_btn.configure(state="disabled")
         self.job.stop()
 
@@ -460,25 +508,26 @@ class SharePanel:
             self.progress.set("正在检查公网网卡和路由器…")
             self.node_message.set("仅为 CC 发现服务申请临时端口，随共享一起停止。")
         elif kind == "automatic":
-            self.helper, first, mapped = value
+            self.helper, mapped = value
             self.seed = self.helper.local_seed
             mode = "UPnP 临时映射已验证" if mapped else "已绑定公网网卡"
-            note = "请导出联网版供新设备接入" if first else "外网可达性待验证"
-            self.node_message.set(f"{mode} · {note}")
-            self.enable_export(True)
+            self.node_message.set(f"{mode} · 外网可达性待验证 · 随共享停止")
         elif kind == "outbound":
             self.node_message.set(f"{value} 正在主动连接已有节点。")
         elif kind == "offline":
             self.helper = self.seed = None
-            self.enable_export(False)
             self.node_message.set(f"{value} 本机发现服务已停止。")
         elif kind == "capacity":
-            self.progress.set("等待同模型的在线节点…    ·    本次匹配最长 10 分钟")
             self.detail.set(
                 f"预计本机最多承担 {value} / {self.model.layers} 层    ·    还需至少 {max(1, self.model.layers - value)} 层"
             )
-            app.network.set("匹配中")
+            self.handle("discovery", self.last_discovery or ("正在寻找 CC 节点…", 0))
+        elif kind == "discovery" and self.waiting:
+            message, count = value
+            self.progress.set(message)
+            app.network.set("匹配中" if count else "发现中")
         elif kind == "linked":
+            self.waiting = False
             self.side, self.route = value
             self.progress.set("已匹配，正在协商分层…")
             self.detail.set(self.route)
@@ -525,9 +574,8 @@ class SharePanel:
         self.job = self.model = None
         if not self.node:
             self.helper = self.seed = None
-            self.enable_export(False)
-            self.node_message.set("")
-        self.ready = self.busy = False
+        self.node_message.set("")
+        self.waiting = self.ready = self.busy = False
         self.loaded = 0
         self.prompt.configure(state="normal")
         self.prompt.delete(0, "end")
