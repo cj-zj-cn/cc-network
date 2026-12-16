@@ -36,6 +36,13 @@ def root():
 @pytest.fixture
 def windows(root, monkeypatch, tmp_path):
     import tkinter as tk
+    from mycellm.cluster import hall_share, pool_upnp
+
+    def no_router(**kwargs):
+        raise AssertionError("No router access allowed during UI tests")
+
+    monkeypatch.setattr(hall_share, "local_addresses", lambda: [])
+    monkeypatch.setattr(pool_upnp, "mapping", no_router)
 
     monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
     monkeypatch.setenv("CC_PROFILE_DIR", str(tmp_path / "profile"))
@@ -88,6 +95,7 @@ def test_empty_seed_list_shows_real_network_state_without_exposing_codes(
 
     monkeypatch.setattr(pool_discovery, "seeds", lambda: [])
     app = windows()
+    app.share.upnp.set(False)
     app.save_btn.invoke()
     wait(app, lambda: not app.share.job)
     assert "发现节点" in app.status.get()
@@ -115,6 +123,7 @@ def network(windows, monkeypatch):
         return await pool_node.serve("127.0.0.1:47681", allow_relay=allow_relay)
 
     monkeypatch.setattr(helper.share, "start_node", start)
+    helper.share.upnp.set(False)
     helper.share.node_btn.invoke()
     wait(helper, lambda: helper.share.seed)
     yield helper
@@ -126,6 +135,7 @@ def contribute(app, helper, monkeypatch):
 
     monkeypatch.setattr(pool_discovery, "seeds", lambda: [helper.share.seed])
     monkeypatch.setattr(pool_discovery, "local_seed", lambda node: node == helper.share.seed)
+    app.share.upnp.set(False)
     app.save_btn.invoke()
     assert app.save_btn["text"] == "停止共享"
 
@@ -214,7 +224,7 @@ def test_volunteer_and_one_peer_can_share(windows, network, monkeypatch, workers
     assert a.share.node and all(w.closed.is_set() for w in workers.values())
 
 
-def test_upnp_is_opt_in_bound_first_and_released_before_socket_close(windows, monkeypatch):
+def test_upnp_defaults_on_but_waits_for_click_and_releases_before_close(windows, monkeypatch):
     from contextlib import asynccontextmanager
     from types import SimpleNamespace
     from mycellm.cluster import pool_node, pool_upnp
@@ -242,8 +252,7 @@ def test_upnp_is_opt_in_bound_first_and_released_before_socket_close(windows, mo
     monkeypatch.setattr(pool_node, "serve", serve)
     app = windows(loaded=False)
     app.navigate("share")
-    assert not app.share.upnp.get() and not events
-    app.share.upnp.set(True)
+    assert app.share.upnp.get() and not events
     app.share.node_btn.invoke()
     wait(app, lambda: app.share.seed or not app.share.node)
     assert app.share.seed and events == ["bound", "mapped"]
@@ -278,7 +287,7 @@ def test_mapping_cleanup_error_reaches_operator(windows, monkeypatch):
         try:
             yield object()
         finally:
-            raise RuntimeError("无法确认已删除映射，请检查路由器的 UDP 47681")
+            raise pool_upnp.CleanupError("无法确认已删除映射，请检查路由器的 UDP 47681")
 
     monkeypatch.setattr(pool_upnp, "mapping", mapping)
     monkeypatch.setattr(pool_node, "serve", serve)
@@ -290,3 +299,201 @@ def test_mapping_cleanup_error_reaches_operator(windows, monkeypatch):
     app.share.node_btn.invoke()
     wait(app, lambda: not app.share.node)
     assert "47681" in app.share.volunteer_status.get()
+
+
+def test_auto_node_lives_only_while_sharing(windows, monkeypatch, workers):  # noqa: F811
+    from contextlib import asynccontextmanager
+    from mycellm.cluster import pool_discovery, pool_node, pool_upnp
+
+    events = []
+    original = pool_node.serve
+
+    async def serve(bind, public, *, allow_relay):
+        return await original("127.0.0.1:47681", allow_relay=allow_relay)
+
+    @asynccontextmanager
+    async def mapping(*, prepare):
+        events.append("prepared")
+        await prepare("192.168.0.1", "8.8.8.8")
+        try:
+            yield object()
+        finally:
+            events.append("released")
+
+    monkeypatch.setattr(pool_upnp, "mapping", mapping)
+    monkeypatch.setattr(pool_node, "serve", serve)
+    monkeypatch.setattr(pool_discovery, "seeds", lambda: [])
+    monkeypatch.setattr(pool_discovery, "local_seed", lambda node: True)
+    a, b = windows(), windows()
+    assert a.share.upnp.get() and not events
+    a.save_btn.invoke()
+    wait(a, lambda: a.share.helper and a.share.helper.pair_count == 1)
+    assert a.share.live_export.winfo_manager() and "导出" in a.share.node_message.get()
+    assert a.public_btn["state"] == "disabled"
+    assert events == ["prepared"]
+    contribute(b, a, monkeypatch)
+    wait(a, lambda: a.share.ready and b.share.ready)
+    a.save_btn.invoke()
+    wait(a, lambda: not a.share.job and not b.share.job)
+    assert events == ["prepared", "released"]
+    assert not a.share.node and not a.share.helper and not a.share.seed
+    assert a.public_btn["state"] == "normal"
+    assert not hall_ui.Preferences.load(b.profile).upnp
+
+
+def test_upnp_failure_still_joins_through_published_node(windows, network, monkeypatch, workers):  # noqa: F811
+    from contextlib import asynccontextmanager
+    from mycellm.cluster import pool_upnp
+
+    @asynccontextmanager
+    async def fail(*, prepare):
+        raise pool_upnp.MappingError("未找到 UPnP 网关")
+        yield
+
+    monkeypatch.setattr(pool_upnp, "mapping", fail)
+    a, b = windows(), windows()
+    contribute(b, network, monkeypatch)
+    a.share.upnp.set(True)
+    a.save_btn.invoke()
+    wait(a, lambda: a.share.ready and b.share.ready)
+    assert "未找到 UPnP 网关" in a.share.node_message.get()
+    assert "主动" in a.share.node_message.get() and not a.share.helper
+    a.save_btn.invoke()
+    wait(a, lambda: not a.share.job and not b.share.job)
+
+
+def test_upnp_diagnosis_without_seed_or_manual_start(windows, monkeypatch, workers):  # noqa: F811
+    from contextlib import asynccontextmanager
+    from mycellm.cluster import pool_upnp, pool_discovery
+
+    @asynccontextmanager
+    async def fail(*, prepare):
+        raise pool_upnp.MappingError("路由器只支持永久映射")
+        yield
+
+    monkeypatch.setattr(pool_upnp, "mapping", fail)
+    monkeypatch.setattr(pool_discovery, "seeds", lambda: [])
+    a = windows()
+    a.save_btn.invoke()
+    wait(a, lambda: not a.share.job)
+    assert "永久映射" in a.share.detail.get() and "联网版" in a.share.detail.get()
+    assert not a.share.ready and not workers
+    a.share.node_btn.invoke()
+    wait(a, lambda: not a.share.node)
+    assert "永久映射" in a.share.volunteer_status.get()
+
+
+def test_direct_ipv4_skips_router(windows, monkeypatch):
+    from mycellm.cluster import hall_share, pool_node
+
+    monkeypatch.setattr(hall_share, "local_addresses", lambda: ["8.8.8.8"])
+    original = pool_node.serve
+
+    async def serve(ip, *, allow_relay):
+        assert ip == "8.8.8.8"
+        return await original("127.0.0.1:47681", allow_relay=allow_relay)
+
+    monkeypatch.setattr(pool_node, "serve", serve)
+    a = windows(loaded=False)
+    a.navigate("share")
+    a.share.node_btn.invoke()
+    wait(a, lambda: a.share.seed or not a.share.node)
+    assert a.share.seed and "公网" in a.share.volunteer_status.get()
+
+
+def test_cancel_with_uncertain_cleanup_never_restarts_matching(windows, monkeypatch, workers):  # noqa: F811
+    import asyncio
+    from contextlib import asynccontextmanager
+    from threading import Event
+    from mycellm.cluster import pool_upnp, pool_discovery
+
+    entered, matched = Event(), Event()
+
+    @asynccontextmanager
+    async def mapping(*, prepare):
+        entered.set()
+        try:
+            await asyncio.Event().wait()
+            yield
+        finally:
+            raise pool_upnp.CleanupError("清理 UDP 47681 失败")
+
+    async def find(*args):
+        matched.set()
+        raise AssertionError
+
+    monkeypatch.setattr(pool_discovery, "seeds", lambda: [object()])
+    monkeypatch.setattr(pool_discovery, "find", find)
+    monkeypatch.setattr(pool_upnp, "mapping", mapping)
+    a = windows()
+    a.save_btn.invoke()
+    wait(a, entered.is_set)
+    a.save_btn.invoke()
+    wait(a, lambda: not a.share.job)
+    assert "清理 UDP" in a.share.detail.get()
+    assert not matched.is_set()
+
+
+@pytest.mark.parametrize("cleanup_failure", [False, True])
+async def test_renewal_failure_preserves_independent_link(monkeypatch, cleanup_failure):
+    import asyncio
+    from types import SimpleNamespace
+    from contextlib import AsyncExitStack
+    from mycellm.cluster import hall_share, pool_upnp
+
+    closed = asyncio.Event()
+    notices = []
+
+    async def renew():
+        raise pool_upnp.MappingError("续租失败")
+
+    async def session():
+        await asyncio.wait_for(closed.wait(), 2)
+        notices.append("finished")
+
+    def release():
+        closed.set()
+        if cleanup_failure:
+            raise pool_upnp.CleanupError("请检查 UDP 47681")
+
+    monkeypatch.setattr(hall_share, "_RENEW_INTERVAL", 0.01)
+    job = SimpleNamespace(emit=lambda kind, value: notices.append((kind, value)))
+    async with AsyncExitStack() as stack:
+        stack.callback(release)
+        await hall_share._supervise(SimpleNamespace(renew=renew), session(), job, stack)
+    message = "请检查 UDP 47681" if cleanup_failure else "续租失败"
+    assert notices == [("offline", message), "finished"]
+
+
+async def test_stop_during_failed_renewal_always_cancels_link(monkeypatch):
+    import asyncio
+    from types import SimpleNamespace
+    from contextlib import AsyncExitStack
+    from mycellm.cluster import hall_share, pool_upnp
+
+    renewing, stopped = asyncio.Event(), asyncio.Event()
+
+    async def renew():
+        renewing.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            raise pool_upnp.MappingError("续租失败") from None
+
+    async def session():
+        try:
+            await asyncio.Event().wait()
+        finally:
+            stopped.set()
+
+    monkeypatch.setattr(hall_share, "_RENEW_INTERVAL", 0.01)
+    job = SimpleNamespace(emit=lambda *_: None)
+    async with AsyncExitStack() as stack:
+        task = asyncio.create_task(
+            hall_share._supervise(SimpleNamespace(renew=renew), session(), job, stack)
+        )
+        await asyncio.wait_for(renewing.wait(), 2)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, 0.5)
+        assert stopped.is_set()

@@ -62,8 +62,12 @@ def seeds(path=None):
 
 
 def sources(own):
+    return combine(seeds(), own)
+
+
+def combine(published, own):
     """Keep the shared release order even when volunteering another node."""
-    nodes = seeds()
+    nodes = list(published)
     if own is None:
         return nodes
     for index, node in enumerate(nodes):

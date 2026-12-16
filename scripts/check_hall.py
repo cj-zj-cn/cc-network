@@ -30,6 +30,7 @@ def exercise(root, model, gpu, route):
         window = tk.Toplevel(root)
         window.withdraw()
         app = hall_ui.Hall(window, start=False)
+        app.share.upnp.set(False)  # This diagnostic must never touch a real router.
         apps.append(app)
         app.select(app.catalog.accept(model))
         app.gpu = gpu

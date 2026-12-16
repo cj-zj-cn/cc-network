@@ -84,6 +84,8 @@ class Hall:
         self.events = SimpleQueue()
         self.running = set()
         self.percent = tk.IntVar(root, self.prefs.percent)
+        self.public_node = tk.BooleanVar(root, self.prefs.upnp)
+        self.public_node.trace_add("write", self._save_network)
         self.search = tk.StringVar(root)
         self.status = tk.StringVar(root, "浏览模型无需下载文件，也不会占用显卡。")
         self.hardware = tk.StringVar(root, "正在检测显卡…" if start else "未检测显卡")
@@ -216,11 +218,11 @@ class Hall:
     def _detail(self):
         area = box(self.side, WHITE)
         area.pack(fill="x")
-        self.cover = canvas(area, width=1, height=97)
+        self.cover = canvas(area, width=1, height=87)
         self.cover.configure(bg=NAVY)
         self.cover.pack(fill="x")
         self.cover.bind("<Configure>", lambda _: artwork(self.cover, self.selected))
-        info = box(area, WHITE, padx=17, pady=12)
+        info = box(area, WHITE, padx=17, pady=8)
         info.pack(fill="x")
         self.file_info = label(info, "", 13, INK, width=1)
         self.file_info.pack(fill="x")
@@ -239,7 +241,7 @@ class Hall:
         self.source_button = action(line, "下载模型", self._source)
         self.source_button.pack(side="right", padx=(9, 0), fill="x", expand=True)
         gpu = box(self.side, padx=18, pady=11)
-        gpu.pack(fill="both", expand=True, pady=(14, 0))
+        gpu.pack(fill="both", expand=True, pady=(10, 0))
         row = box(gpu)
         row.pack(fill="x")
         label(row, "显存分配", 17, INK, True).pack(side="left")
@@ -297,8 +299,23 @@ class Hall:
         self.blocks.bind("<Configure>", lambda _: self._capacity())
         self.save_btn = action(gpu, "开始共享", lambda: self.share.toggle(), "teal", pady=6)
         self.save_btn.pack(side="bottom", fill="x", pady=(6, 0))
-        self.share_hint = label(gpu, "加入公共算力池，伙伴可能接触推理内容。", 12, MUTED)
+        self.share_hint = label(gpu, "公开地址，计算伙伴可能接触推理内容。", 12, MUTED)
         self.share_hint.pack(side="bottom", fill="x")
+        self.public_btn = tk.Checkbutton(
+            gpu,
+            variable=self.public_node,
+            text="共享时提供发现和助连 · UPnP 临时映射 UDP 47681",
+            font=(FONT, -12),
+            bg=gpu["bg"],
+            activebackground=gpu["bg"],
+            fg=INK,
+            bd=0,
+            padx=0,
+            pady=0,
+            highlightthickness=0,
+            anchor="w",
+        )
+        self.public_btn.pack(side="bottom", fill="x", pady=(2, 1))
 
     def _download_view(self):
         self.download_page = area = box(self.content, padx=24, pady=20)
@@ -717,6 +734,10 @@ class Hall:
         else:
             self.status.set(message)
 
+    def _save_network(self, *_):
+        self.prefs.upnp = self.public_node.get()
+        self._save("已保存共享时的发现服务设置。")
+
     def save_budget(self):
         self.prefs.percent = self.percent.get()
         self._save(f"已保存显存比例 {self.prefs.percent}%。")
@@ -822,7 +843,7 @@ class Hall:
 
     def _finish(self, key, ok, result):
         if key == "export":
-            self.share.export_btn.configure(state="normal" if self.share.seed else "disabled")
+            self.share.enable_export(bool(self.share.seed))
             self.status.set("联网版已导出，包含本机公网节点信息。" if ok else f"导出失败，{result}")
         elif key == "probe":
             self.gpu = result if ok else None

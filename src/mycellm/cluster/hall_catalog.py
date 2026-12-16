@@ -113,6 +113,7 @@ class Preferences:
     percent: int = 85
     files: list[Path] = field(default_factory=list)
     directory: Path | None = None
+    upnp: bool = True
 
     @classmethod
     def load(cls, path):
@@ -130,6 +131,7 @@ class Preferences:
                 if isinstance(files, list)
                 else [],
                 _local(data.get("directory")),
+                data.get("upnp", True) is True,
             )
         except (ValueError, OSError, RecursionError):
             return cls()
@@ -141,6 +143,7 @@ class Preferences:
         path.parent.mkdir(exist_ok=True, parents=True)
         values = {
             "percent": self.percent,
+            "upnp": self.upnp,
             "directory": str(self.directory or ""),
             "files": [str(p) for p in self.files],
         }
