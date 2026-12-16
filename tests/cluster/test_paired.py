@@ -333,6 +333,25 @@ async def test_grant_expires_while_idle(model, workers, monkeypatch):
             await a.session.ask("expired")
 
 
+async def test_last_answer_survives_slow_requester_at_quota(model, workers, monkeypatch):
+    monkeypatch.setattr(paired, "MAX_JOBS", 1)
+    async with connect(model) as (a, b):
+        finish = b.session._job
+
+        async def slow_finish():
+            answer = await finish()
+            await a.wait("quota")
+            # Let the other event loop finish its last turn before delivering
+            # our local result, as on a busy Windows desktop.
+            await asyncio.sleep(0.05)
+            return answer
+
+        monkeypatch.setattr(b.session, "_job", slow_finish)
+        assert await b.session.ask("last question") == "42"
+        await asyncio.gather(a.task, b.task)
+        assert all(worker.closed.is_set() for worker in workers.values())
+
+
 async def test_joint_question_budget(model, workers, monkeypatch):
     monkeypatch.setattr(paired, "MAX_JOBS", 2)
     async with connect(model) as (a, b):

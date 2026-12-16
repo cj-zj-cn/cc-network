@@ -393,7 +393,7 @@ class Paired:
         # The caller can retain the last completed answer while we release the GPU.
         self._quota_reached = True
         self._emit("quota", answer)
-        if self._percent is not None and answer is None:
+        if answer is None:
             # Closing QUIC immediately can discard the last result/ready frame.
             # Give the requester time to finish reading it and close first.
             try:
