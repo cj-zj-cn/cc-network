@@ -9,9 +9,10 @@ import stat
 import subprocess
 import tempfile
 import threading
-from collections.abc import Callable
 from contextlib import ExitStack, suppress
 from pathlib import Path
+from time import monotonic
+from typing import Protocol
 
 import httpx
 
@@ -43,6 +44,13 @@ _PARTS = (
 )
 _CACHE = ".cc-qwen-14b-q4-k-m"
 _BLOCK = 4 << 20
+_PROGRESS_INTERVAL = 0.25
+
+
+class Progress(Protocol):
+    """Only network transfers pass a fourth argument, in bytes per second."""
+
+    def __call__(self, title: str, done: int, total: int, rate: float = ..., /) -> None: ...
 
 
 def _check_cancel(cancel):
@@ -112,7 +120,7 @@ def _trusted_request(request):
 
 def _fetch(client, source, path, size, offset, total, progress, cancel):
     status = f"正在从 {source} 下载分片"
-    progress(status, offset, total)
+    progress(status, offset, total, 0.0)
     _check_cancel(cancel)
     with client.stream("GET", f"{SOURCES[source]}/{path.name}") as reply:
         reply.raise_for_status()
@@ -126,15 +134,24 @@ def _fetch(client, source, path, size, offset, total, progress, cancel):
             file = path.open("xb")
             pending.callback(path.unlink, missing_ok=True)
             with file:
-                done = 0
+                done = last_done = 0
+                last_time = monotonic()
+                rate = 0.0
                 for data in reply.iter_bytes():
                     _check_cancel(cancel)
                     if done + len(data) > size:
                         raise httpx.RequestError("分片过大")
                     file.write(data)
                     done += len(data)
-                    if done % _BLOCK < len(data) or done == size:
-                        progress(status, offset + done, total)
+                    now = monotonic()
+                    elapsed = now - last_time
+                    if elapsed >= _PROGRESS_INTERVAL:
+                        rate = (done - last_done) / elapsed
+                        last_done, last_time = done, now
+                    elif done < size:
+                        continue
+                    # Flush short tails with the last stable rate.
+                    progress(status, offset + done, total, rate)
             pending.pop_all()
 
 
@@ -208,7 +225,7 @@ def _merge(stage, output, progress, cancel):
 def download(
     directory: Path,
     source: str | None,
-    progress: Callable[[str, int, int], None],
+    progress: Progress,
     cancel: threading.Event,
 ) -> Path:
     """Run on a worker thread. Auto mode prefers the last successful official source."""

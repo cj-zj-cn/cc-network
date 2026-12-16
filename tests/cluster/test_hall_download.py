@@ -74,6 +74,74 @@ def job(tmp_path, monkeypatch):
     )
 
 
+@pytest.fixture
+def timed_response(monkeypatch):
+    now = 100.0
+    monkeypatch.setattr(hd, "monotonic", lambda: now)
+
+    def response(*chunks):
+        def stream():
+            nonlocal now
+            for elapsed, data in chunks:
+                now += elapsed
+                if isinstance(data, Exception):
+                    raise data
+                yield data
+
+        return httpx.Response(200, content=stream())
+
+    return response
+
+
+def _transfer_events(job):
+    return [call.args[1:] for call in job.progress.call_args_list if len(call.args) != 3]
+
+
+def test_slow_progress_counts_cached_bytes_only_toward_completion(job, timed_response):
+    cache = job.directory / hd._CACHE
+    cache.mkdir(parents=True)
+    (name, first), (_, second), (_, third) = job.parts.items()
+    (cache / name).write_bytes(first)
+    job.request.side_effect = [
+        timed_response((0.5, second[:3]), (1.0, second[3:])),
+        timed_response((0.0, third)),
+    ]
+
+    assert job.start().read_bytes() == job.merged
+    assert _transfer_events(job) == [
+        (6, 18, 0.0),
+        (9, 18, 6.0),
+        (12, 18, 3.0),
+        (12, 18, 0.0),
+        (18, 18, 0.0),
+    ]
+
+
+def test_fast_progress_throttles_updates_and_preserves_rate_for_short_tail(
+    tmp_path, timed_response
+):
+    block = b"x" * (512 << 10)
+    reply = timed_response(*[(1 / 64, block)] * 32, (0.00001, b"!"))
+    total = (16 << 20) + 1
+    events = []
+    with httpx.Client(transport=httpx.MockTransport(lambda req: reply)) as client:
+        hd._fetch(
+            client,
+            "ModelScope",
+            tmp_path / "part",
+            total,
+            0,
+            total,
+            lambda *args: events.append(args[1:]),
+            Event(),
+        )
+
+    assert events[0] == (0, total, 0.0)
+    assert 1 <= len(events[1:-1]) <= 2
+    assert all(rate == 32 << 20 for _, _, rate in events[1:-1])
+    assert events[-1] == (total, total, 32 << 20)
+
+
 def test_fallback_then_reuse_existing_file_without_network_or_runtime(job):
     first, *rest = job.parts.values()
     job.request.side_effect = [httpx.Response(200, content=b"badsha")] + [
@@ -169,19 +237,16 @@ def test_corrupt_cache_rechecked_before_merge(job):
     assert job.request.call_args.args[0].url.path.endswith("/" + bad)
 
 
-def test_midstream_interruption_retries_entire_shard(job):
-    class BrokenStream(httpx.SyncByteStream):
-        def __iter__(self):
-            yield b"part"
-            raise httpx.ReadTimeout("lost connection")
-
-    job.request.side_effect = [httpx.Response(200, stream=BrokenStream())] + [
-        httpx.Response(200, content=body) for body in job.parts.values()
+def test_midstream_interruption_retries_entire_shard_and_resets_rate(job, timed_response):
+    job.request.side_effect = [
+        timed_response((0.5, b"part"), (5, httpx.ReadTimeout("lost connection"))),
+        *(timed_response((2, body)) for body in job.parts.values()),
     ]
     assert job.start().read_bytes() == job.merged
     first, retry = [call.args[0].url for call in job.request.call_args_list[:2]]
     assert first.host != retry.host
     assert first.path.split("/")[-1] == retry.path.split("/")[-1]
+    assert _transfer_events(job)[:4] == [(0, 18, 0.0), (4, 18, 8.0), (0, 18, 0.0), (6, 18, 3.0)]
 
 
 def test_bad_merge_or_competing_file_never_overwritten(job, monkeypatch):
