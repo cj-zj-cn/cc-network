@@ -1,8 +1,10 @@
 """Local source selection never depends on external connectivity."""
 
+import ctypes
 import ipaddress
 import socket
 from contextlib import nullcontext
+from types import SimpleNamespace
 
 import pytest
 
@@ -79,7 +81,21 @@ def windows_tables(monkeypatch):
         "GetIpInterfaceTable": [],
         "GetIpForwardTable2": [],
         "GetUnicastIpAddressTable": [],
+        "GetBestInterfaceEx": {},
     }
+
+    def lookup(destination, result):
+        address = ctypes.cast(destination, ctypes.POINTER(peer_addresses._SockAddr)).contents
+        assert address.family == socket.AF_INET
+        gateway = socket.inet_ntop(socket.AF_INET, bytes(address.ipv4))
+        index = data["GetBestInterfaceEx"].get(gateway)
+        if index is None:
+            return 1231  # ERROR_NETWORK_UNREACHABLE
+        ctypes.cast(result, ctypes.POINTER(ctypes.c_uint32)).contents.value = index
+        return 0
+
+    api = SimpleNamespace(iphlpapi={"GetBestInterfaceEx": lookup})
+    monkeypatch.setattr(ctypes, "windll", api, raising=False)
     monkeypatch.setattr(peer_addresses, "platform", "win32")
     monkeypatch.setattr(peer_addresses, "_rows", lambda name, row: nullcontext(data[name]))
     monkeypatch.setattr(socket, "gethostname", lambda: pytest.fail("unexpected hostname fallback"))
@@ -101,16 +117,19 @@ def add_source(
     blocked=False,
 ):
     family = socket.AF_INET6 if ":" in ip else socket.AF_INET
+    index = luid + 10
     tables["GetIfTable2"].append(
-        peer_addresses._Interface(luid=luid, flags=hardware, status=1 if up else 2, kind=kind)
+        peer_addresses._Interface(
+            luid=luid, index=index, flags=hardware, status=1 if up else 2, kind=kind
+        )
     )
     tables["GetIpInterfaceTable"].append(
         peer_addresses._IPInterface(
-            luid=luid, family=family, metric=cost, disable_default_routes=blocked
+            luid=luid, index=index, family=family, metric=cost, disable_default_routes=blocked
         )
     )
     source = peer_addresses._Unicast(
-        luid=luid, dad_state=state, skip_as_source=skip, prefix_length=prefix
+        luid=luid, index=index, dad_state=state, skip_as_source=skip, prefix_length=prefix
     )
     source.address.family = family
     if family == socket.AF_INET6:
@@ -121,11 +140,12 @@ def add_source(
 
 
 def add_route(tables, luid, metric, family=socket.AF_INET, length=0, *, gateway="0.0.0.0"):
-    route = peer_addresses._Route(luid=luid, metric=metric, prefix_length=length)
+    route = peer_addresses._Route(luid=luid, index=luid + 10, metric=metric, prefix_length=length)
     route.prefix.family = family
     route.next_hop.family = socket.AF_INET
     route.next_hop.ipv4[:] = ipaddress.IPv4Address(gateway).packed
     tables["GetIpForwardTable2"].append(route)
+    tables["GetBestInterfaceEx"][gateway] = route.index
 
 
 def test_windows_prefers_physical_then_default_route_and_lowest_total_metric(tables):

@@ -127,6 +127,20 @@ class _Unicast(Structure):  # MIB_UNICASTIPADDRESS_ROW
     ]
 
 
+def _best_ipv4_interface(gateway: ipaddress.IPv4Address) -> int:
+    """Ask Windows which interface an unbound connection to the gateway would use."""
+    lookup = ctypes.windll.iphlpapi["GetBestInterfaceEx"]
+    lookup.argtypes = [ctypes.POINTER(_SockAddr), ctypes.POINTER(c_uint32)]
+    lookup.restype = c_uint32
+    destination = _SockAddr(family=socket.AF_INET)
+    destination.ipv4[:] = gateway.packed
+    index = c_uint32()
+    error = lookup(ctypes.byref(destination), ctypes.byref(index))
+    if error:
+        raise OSError(error, "GetBestInterfaceEx failed")
+    return index.value
+
+
 @contextmanager
 def _rows(name, row):
     """Borrow a local IP Helper table for the duration of the with block."""

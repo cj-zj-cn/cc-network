@@ -9,6 +9,7 @@ from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass
 from ipaddress import IPv4Address, IPv4Network
+from typing import NamedTuple
 from urllib.parse import urlsplit
 
 from . import peer_addresses
@@ -104,8 +105,19 @@ def _on_link(source: peer_addresses._WindowsSource, gateway: IPv4Address) -> boo
     )
 
 
-def _route() -> tuple[str, str]:
-    """Rank usable source and gateway pairs before discarding the Windows LUID."""
+class _Router(NamedTuple):
+    lan_ip: str
+    gateway: str
+    luid: int
+
+    def check(self) -> None:
+        with _step("核实 UPnP 网关"):
+            if _route() != self:
+                raise MappingError("UPnP 网关或网络接口已变更，请重新启动发现节点。")
+
+
+def _route() -> _Router:
+    """Choose the preferred physical gateway and verify Windows routes to it directly."""
     sources = [
         s
         for s in peer_addresses._windows_sources()
@@ -131,9 +143,15 @@ def _route() -> tuple[str, str]:
             gateway = IPv4Address(bytes(route.next_hop.ipv4))
             for source in sources:
                 if route.luid == source.luid and _on_link(source, gateway):
-                    candidates.append((source.rank(route.metric), source.ip, str(gateway)))
+                    router = _Router(source.ip, str(gateway), source.luid)
+                    candidates.append((source.rank(route.metric), router, route.index))
     if candidates:
-        return min(candidates)[1:]
+        _, router, index = min(candidates)
+        # SSDP binds to the LAN address, but the router's HTTP client is unbound.
+        # A more specific VPN route to the same IP can override the default.
+        if not index or peer_addresses._best_ipv4_interface(IPv4Address(router.gateway)) != index:
+            raise MappingError("Windows 通过其他网络接口访问此网关，已停止 UPnP。")
+        return router
     if not has_default:
         raise MappingError("Windows 未提供 IPv4 默认路由，无法使用 UPnP。")
     raise MappingError("Windows 有 IPv4 默认路由，但没有适合 UPnP 的直连网关。")
@@ -255,13 +273,17 @@ async def _finish(task: asyncio.Task, *, cleanup=False) -> None:
 
 @dataclass(frozen=True)
 class _Lease:
-    lan_ip: str
+    _router: _Router
     public_ip: str
-    _gateway: str
     _service: UpnpService
     _description: str
 
+    @property
+    def lan_ip(self) -> str:
+        return self._router.lan_ip
+
     async def _read(self):
+        self._router.check()
         try:
             return await self._service.async_call_action("GetSpecificPortMappingEntry", **_KEY)
         except UpnpActionError as exc:
@@ -295,6 +317,7 @@ class _Lease:
         # A cancelled HTTP request does not cancel a router's pending write.
         # Keep the deadline inside the shield so cleanup cannot overtake the add.
         async def write():
+            self._router.check()
             async with asyncio.timeout(_WRITE_TIMEOUT):
                 await self._service.async_call_action(
                     "AddPortMapping",
@@ -311,23 +334,20 @@ class _Lease:
     async def renew(self) -> None:
         """Stop if the route, public endpoint or ownership changed."""
         with _step("续租 UDP 47681"):
-            if (
-                _route() != (self.lan_ip, self._gateway)
-                or await _public(self._service) != self.public_ip
-            ):
-                raise MappingError("UPnP 续租已停止，网关或公网 IPv4 已变更，请重启发现节点。")
+            self._router.check()
+            if await _public(self._service) != self.public_ip:
+                raise MappingError("UPnP 续租已停止，公网 IPv4 已变更，请重启发现节点。")
             await self._verify()
             await self._add()
             await self._verify(fresh=True)
 
     async def _release(self) -> None:
-        if _route() != (self.lan_ip, self._gateway):
-            raise CleanupError("网关已变更，无法确认清理结果，请检查原路由器上的 UDP 47681。")
         entry = await self._read()
         if entry is None:
             return
         if not self._owns(entry):
             raise CleanupError("无法确认映射归属，未执行清理，请检查路由器上的 UDP 47681。")
+        self._router.check()
         try:
             await self._service.async_call_action("DeletePortMapping", **_KEY)
         except UpnpActionError as exc:
@@ -354,21 +374,20 @@ async def mapping(*, prepare: Callable[[str, str], Awaitable[object]]) -> AsyncI
     if SsdpSearchListener is None:
         raise MappingError("无法加载 Windows UPnP 组件，请使用完整的 CC Windows 版本。")
     with _step("读取 Windows IPv4 默认网关"):
-        lan, gateway = _route()
+        router = _route()
     with _step("在本机网卡上执行 SSDP 发现"):
         async with asyncio.timeout(6):
-            location = await _discover(lan, gateway)
+            location = await _discover(router.lan_ip, router.gateway)
+        router.check()
     service, public = await _connection(location)
     try:
-        await prepare(lan, public)
+        await prepare(router.lan_ip, public)
     except OSError as exc:
         if getattr(exc, "winerror", None) == 10048 or exc.errno in (10048, 98):
             raise MappingError("本机 UDP 47681 已被占用，请检查是否已有发现节点运行。") from None
         raise MappingError("本机无法绑定 UDP 47681，请检查网卡和端口占用。") from None
-    lease = _Lease(lan, public, gateway, service, "CC-" + secrets.token_hex(8))
+    lease = _Lease(router, public, service, "CC-" + secrets.token_hex(8))
     with _step("查询路由器 UDP 47681 映射"):
-        if _route() != (lan, gateway):
-            raise MappingError("网络地址已变更，请重新启动发现节点。")
         if await lease._read() is not None:
             raise MappingError("路由器上的 UDP 47681 已有映射，CC 未覆盖现有规则。")
     cleanup = True
@@ -376,9 +395,9 @@ async def mapping(*, prepare: Callable[[str, str], Awaitable[object]]) -> AsyncI
         with _step("申请临时映射 UDP 47681"):
             try:
                 await lease._add()
-            except UpnpActionError:
-                # An explicit SOAP refusal did not grant us a lease. Preserve that
-                # diagnosis and never touch the conflicting mapping on the router.
+            except (MappingError, UpnpActionError):
+                # The route check stopped the write, or SOAP explicitly refused it.
+                # Neither granted a lease, so do not contact the router again.
                 cleanup = False
                 raise
         with _step("验证 UDP 47681 映射"):

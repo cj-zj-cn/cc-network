@@ -32,7 +32,7 @@ class Gateway:
     """Stand in for the library's WANIPConnection service."""
 
     service_type = "urn:schemas-upnp-org:service:WANIPConnection:1"
-    route = LAN, GW
+    route = LAN, GW, 1
     address = WAN
     entry = None
     lease = 600
@@ -88,6 +88,7 @@ class Gateway:
             self.writes += 1
             assert kwargs == {
                 **ENTRY,
+                "NewInternalClient": self.route[0],
                 "NewPortMappingDescription": kwargs["NewPortMappingDescription"],
             }
             self.entry = {**kwargs, "NewLeaseDuration": self.lease}
@@ -141,7 +142,7 @@ def offline_router(monkeypatch):
 
 @pytest.fixture
 def router(offline_router, monkeypatch):
-    monkeypatch.setattr(pool_upnp, "_route", lambda: offline_router.route)
+    monkeypatch.setattr(pool_upnp, "_route", lambda: pool_upnp._Router(*offline_router.route))
     return offline_router
 
 
@@ -281,7 +282,7 @@ async def test_uncertain_cleanup_names_port_and_does_not_claim_success(router, f
             elif fault == "delete":
                 router.alerts["DeletePortMapping"] = TimeoutError("private")
             elif fault == "route":
-                router.route = ("10.0.0.2", "10.0.0.1")
+                router.route = ("10.0.0.2", "10.0.0.1", 2)
             elif fault == "unknown_owner":
                 del router.entry["NewPortMappingDescription"]
             else:
@@ -485,7 +486,7 @@ async def test_cancelled_add_checks_for_lease_even_when_response_lost(router):
 async def test_route_change_while_binding_does_not_forward(router):
     async def changed(*args):
         await router.prepare(*args)
-        router.route = "10.0.0.2", "10.0.0.1"
+        router.route = "10.0.0.2", "10.0.0.1", 2
 
     with pytest.raises(ValueError):
         async with mapping(prepare=changed):
@@ -521,7 +522,7 @@ async def test_changed_public_endpoint_stops_renewal_and_cleans_up(router):
 async def test_route_change_never_contacts_replacement_network(router):
     with pytest.raises(ValueError):
         async with mapping(prepare=router.prepare) as lease:
-            router.route = "10.0.0.2", "10.0.0.1"
+            router.route = "10.0.0.2", "10.0.0.1", 2
             await lease.renew()
     assert router.writes == 1 and not router.deletes
 
@@ -532,7 +533,7 @@ def test_route_selects_private_gateway_on_preferred_local_lan(tables):
     add_route(tables, 1, 1, gateway="10.0.0.2")
     add_route(tables, 2, 1, gateway="10.0.0.1")
     add_route(tables, 1, 5, gateway=GW)
-    assert pool_upnp._route() == (LAN, GW)
+    assert pool_upnp._route() == (LAN, GW, 1)
 
 
 @pytest.mark.parametrize("virtual", [False, True])
@@ -543,23 +544,120 @@ def test_upnp_uses_shared_wifi_without_exposing_it_as_a_peer_address(tables, vir
     add_source(tables, 1, WIFI, kind=71, cost=40)
     add_route(tables, 1, 10, gateway=WIFI_GW)
     assert peer_addresses.local_addresses() == (["10.0.0.2"] if virtual else [])
-    assert pool_upnp._route() == (WIFI, WIFI_GW)
+    assert pool_upnp._route() == (WIFI, WIFI_GW, 1)
 
 
-async def test_shared_wifi_gateway_change_during_bind_stops_before_mapping(tables, offline_router):
+@pytest.fixture
+def wifi_router(tables, offline_router):
     add_source(tables, 1, WIFI, kind=71)
     add_route(tables, 1, 10, gateway=WIFI_GW)
-    offline_router.route = WIFI, WIFI_GW
+    offline_router.route = WIFI, WIFI_GW, 1
     offline_router.reply.update(_remote_addr=(WIFI_GW, 1900), location=f"http://{WIFI_GW}/igd")
+    return offline_router
+
+
+@pytest.mark.parametrize("ip,gateway", [(LAN, GW), (WIFI, WIFI_GW)])
+async def test_gateway_routed_over_virtual_adapter_never_starts_ssdp(
+    tables, offline_router, ip, gateway
+):
+    offline_router.route = ip, gateway, 1
+    offline_router.reply.update(_remote_addr=(gateway, 1900), location=f"http://{gateway}/igd")
+    add_source(tables, 1, ip, kind=71)
+    add_route(tables, 1, 10, gateway=gateway)
+    add_source(tables, 2, "10.0.0.2", kind=53, hardware=False)
+    tables["GetBestInterfaceEx"][gateway] = tables["GetIfTable2"][-1].index
+    with pytest.raises(pool_upnp.MappingError, match="UPnP") as error:
+        async with mapping(prepare=offline_router.prepare):
+            pytest.fail("gateway is reached through the virtual adapter")
+    assert not offline_router.searched and not offline_router.calls
+    assert ip not in str(error.value) and gateway not in str(error.value)
+
+
+async def test_unavailable_gateway_route_lookup_fails_closed(tables, wifi_router):
+    tables["GetBestInterfaceEx"].clear()
+    with pytest.raises(pool_upnp.MappingError):
+        async with mapping(prepare=wifi_router.prepare):
+            pytest.fail("unknown outbound interface")
+    assert not wifi_router.searched
+
+
+async def test_shared_wifi_lease_can_be_verified_renewed_and_released(wifi_router):
+    async with mapping(prepare=wifi_router.prepare) as lease:
+        assert (lease.lan_ip, lease.public_ip) == (WIFI, WAN)
+        assert wifi_router.entry["NewInternalClient"] == WIFI
+        await lease.renew()
+    assert wifi_router.writes == 2 and wifi_router.deletes == 1 and wifi_router.entry is None
+
+
+def switch_interface(tables):
+    # Same source, gateway and reused interface index, different Windows LUID.
+    for name in (
+        "GetIfTable2",
+        "GetIpInterfaceTable",
+        "GetUnicastIpAddressTable",
+        "GetIpForwardTable2",
+    ):
+        tables[name][0].luid = 3
+
+
+async def test_interface_change_during_ssdp_prevents_http(tables, wifi_router, monkeypatch):
+    discover = pool_upnp._discover
 
     async def changed(*args):
-        await offline_router.prepare(*args)
-        add_route(tables, 1, 1, gateway="100.90.5.2")
+        location = await discover(*args)
+        switch_interface(tables)
+        return location
+
+    monkeypatch.setattr(pool_upnp, "_discover", changed)
+    wifi_router.describe_error = AssertionError("contacted a replacement router")
+    with pytest.raises(pool_upnp.MappingError, match="变更"):
+        async with mapping(prepare=wifi_router.prepare):
+            pytest.fail("interface changed")
+    assert wifi_router.stopped and not wifi_router.calls
+
+
+async def test_interface_change_after_port_query_stops_add(tables, wifi_router):
+    call = wifi_router.async_call_action
+
+    async def changed(action, **kwargs):
+        if action == "GetSpecificPortMappingEntry":
+            switch_interface(tables)
+        return await call(action, **kwargs)
+
+    wifi_router.async_call_action = changed
+    with pytest.raises(pool_upnp.MappingError, match="变更"):
+        async with mapping(prepare=wifi_router.prepare):
+            pytest.fail("interface changed after query")
+    assert not wifi_router.writes and not wifi_router.deletes
+
+
+@pytest.mark.parametrize("renew", [False, True])
+async def test_same_ips_on_new_interface_stop_renewal_and_cleanup(tables, wifi_router, renew):
+    with pytest.raises(pool_upnp.CleanupError):
+        async with mapping(prepare=wifi_router.prepare) as lease:
+            prior = wifi_router.calls.copy()
+            switch_interface(tables)
+            if renew:
+                with pytest.raises(pool_upnp.MappingError, match="变更"):
+                    await lease.renew()
+    assert wifi_router.calls == prior
+
+
+@pytest.mark.parametrize("change", ["gateway", "interface"])
+async def test_shared_wifi_route_change_during_bind_stops_before_mapping(
+    tables, wifi_router, change
+):
+    async def changed(*args):
+        await wifi_router.prepare(*args)
+        if change == "interface":
+            switch_interface(tables)
+        else:
+            add_route(tables, 1, 1, gateway="100.90.5.2")
 
     with pytest.raises(pool_upnp.MappingError, match="变更"):
         async with mapping(prepare=changed):
             pytest.fail("gateway changed")
-    assert offline_router.calls == ["GetExternalIPAddress"]
+    assert wifi_router.calls == ["GetExternalIPAddress"]
 
 
 def test_upnp_ranks_only_eligible_routes_by_total_interface_and_route_metric(tables):
@@ -569,9 +667,9 @@ def test_upnp_ranks_only_eligible_routes_by_total_interface_and_route_metric(tab
     add_source(tables, 2, WIFI, kind=71, cost=15)
     add_route(tables, 2, 30, gateway="100.90.5.2")
     add_route(tables, 2, 20, gateway=WIFI_GW)
-    assert pool_upnp._route() == (WIFI, WIFI_GW)
+    assert pool_upnp._route() == (WIFI, WIFI_GW, 2)
     add_route(tables, 1, 25, gateway=GW)
-    assert pool_upnp._route() == (LAN, GW)
+    assert pool_upnp._route() == (LAN, GW, 1)
 
 
 @pytest.mark.parametrize(
@@ -592,7 +690,7 @@ def test_ineligible_duplicate_cannot_mask_or_redirect_physical_source(tables, in
     add_route(tables, 1, 100, gateway=GW)
     add_source(tables, 2, LAN, **invalid)
     add_route(tables, 2, 1, gateway="192.168.1.2")
-    assert pool_upnp._route() == (LAN, GW)
+    assert pool_upnp._route() == (LAN, GW, 1)
 
 
 @pytest.mark.parametrize(
