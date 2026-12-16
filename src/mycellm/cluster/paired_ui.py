@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-import socket
+import errno
 import threading
 import tkinter as tk
 from contextlib import AsyncExitStack, suppress
@@ -15,12 +15,15 @@ from tkinter.scrolledtext import ScrolledText
 from . import desktop_settings, peer, runtime
 from .desktop import FONT, INK, MUTED, PAPER, TEAL, button, enable, label, panel, size
 from .paired import Offer, Paired
-from .peer_routes import choose_host
-from .peer_wire import bind_address, scope
+from .peer_addresses import local_addresses as _addresses, pick_address
+from .peer_helper import parse_helper
+from .peer_routes import HelperUnavailable, choose_host
+from .peer_wire import scope
 
 _SAMPLE = "f80eeedb22b52cfaca9e33551d07322e32ebb8a3fc4176c56c047034e6d9cd1a"
 _ROUTES = {"direct": "直连", "punch": "UDP 打洞直连", "relay": "CC 加密中继"}
 _OFFLINE = "未连接   ·   不监听、不共享"
+_PORT = 47681
 
 
 def _source(digest):
@@ -31,6 +34,14 @@ def _source(digest):
 
 def _message(error):
     # Don’t expose OS errors, raw native diagnostics or arbitrary peer data.
+    if isinstance(error, HelperUnavailable):
+        return "助连节点暂时无法连接。请确认节点在线，或换用新的助连码。"
+    if isinstance(error, OSError) and error.errno in (errno.EADDRINUSE, 10048):
+        return "自定义端口已被占用。请在网络设置中恢复自动选择后重试。"
+    if isinstance(error, OSError) and error.errno in (errno.EADDRNOTAVAIL, 10049):
+        return "网络已变化。请在网络设置中重新检测，再创建邀请。"
+    if isinstance(error, OSError) and error.errno in (errno.EACCES, 10013):
+        return "访问受限。若更改过端口，请在网络设置中恢复自动选择。"
     if isinstance(error, TimeoutError):
         return "连接、邀请或任务超时。请重建邀请，无法直连时可使用在线 CC 助连节点。"
     if isinstance(error, ConnectionError):
@@ -39,7 +50,7 @@ def _message(error):
         text = str(error)
         if len(text) <= 96 and not text.isascii() and not any(c in text for c in "/\\\n"):
             return text
-    return "无法完成操作，请检查本机地址、GGUF、Vulkan 显存和完整的分层运行库。"
+    return "无法完成操作，请检查网络、模型文件、显存和客户端是否完整。"
 
 
 class _Activity:
@@ -85,9 +96,14 @@ class _Activity:
 
     async def assist(self, bind, pairs, mib, minutes):
         helper = await peer.assist(
-            bind, max_pairs=pairs, max_bytes=mib << 20, max_seconds=minutes * 60
+            bind,
+            max_pairs=pairs,
+            max_bytes=mib << 20,
+            max_seconds=minutes * 60,
+            preferred_port=_PORT,
         )
         try:
+            self.emit("port", parse_helper(helper.address)[0][1])
             self.emit("invite", helper.address)
             await asyncio.sleep(minutes * 60)
         finally:
@@ -96,8 +112,9 @@ class _Activity:
     async def connect(self, side, address, helpers, lan, relay, model, cut):
         async with AsyncExitStack() as resources:
             if side == "head":
-                owner = await choose_host(address, helpers, allow_relay=relay)
+                owner = await choose_host(address, helpers, allow_relay=relay, preferred_port=_PORT)
                 resources.push_async_callback(owner.close)
+                self.emit("port", owner.local_address[1])
                 self.emit("invite", owner.invite)
                 link = await owner.accept()
             else:
@@ -126,17 +143,6 @@ class _Activity:
 
         with suppress(RuntimeError):
             self.loop.call_soon_threadsafe(lambda: asyncio.create_task(perform()))
-
-
-def _addresses():
-    found = ["127.0.0.1", "::1"]
-    with suppress(OSError):
-        for *_, address in socket.getaddrinfo(socket.gethostname(), 0, type=socket.SOCK_DGRAM):
-            ip = address[0]
-            with suppress(ValueError):
-                if scope(ip) != "loopback" and ip not in found:
-                    found.append(ip)
-    return found
 
 
 def open_paired(parent):
@@ -168,7 +174,7 @@ class _PairedWindow:
         self._quota_answer = None
         self.route = tk.StringVar(win, _OFFLINE)
         self.status = tk.StringVar(
-            win, "创建者先选择模型，加入者可先粘贴邀请。仅与信任的伙伴组队。"
+            win, "创建邀请前先选择模型。收到邀请可直接加入。请只与信任的伙伴组队。"
         )
         head = panel(win, INK, padx=20, pady=10)
         head.pack(fill="x")
@@ -191,48 +197,93 @@ class _PairedWindow:
         self.timer = win.after(40, self._drain)
 
     def _connection(self, parent):
-        self.bind_ip = tk.StringVar(parent, "127.0.0.1")
+        self.bind_ip = tk.StringVar(parent)
+        self.port = tk.StringVar(parent, str(_PORT))
         self.helpers = tk.StringVar(parent)
         self.invite = tk.StringVar(parent)
         self.lan = tk.BooleanVar(parent)
         self.relay = tk.BooleanVar(parent, True)
-        label(parent, "01   组队", INK, 17, True).pack(fill="x")
-        label(parent, "本机 IP，端口可选   ·   IPv6 用 [地址]:端口", MUTED, 13).pack(
-            fill="x", pady=(9, 3)
-        )
-        self.address = ttk.Combobox(parent, textvariable=self.bind_ip, font=(FONT, -14))
-        self.address.configure(postcommand=lambda: self.address.configure(values=_addresses()))
-        self.address.pack(fill="x", ipady=1)
-        label(parent, "127.0.0.1 仅供自测。0.0.0.0 仅配合公网助连码。", MUTED, 13).pack(
-            fill="x", pady=(3, 7)
-        )
-        label(parent, "创建时可填 1–4 个助连码，用空格分隔", MUTED, 13).pack(fill="x")
-        self.helper_entry = ttk.Entry(parent, textvariable=self.helpers, font=(FONT, -14))
-        self.helper_entry.pack(fill="x", ipady=1, pady=3)
+        self.network_hint = tk.StringVar(parent)
+        self.network_inputs = []
+        self._manual_ip = ""
+        self._advanced = False
         row = panel(parent)
         row.pack(fill="x")
-        self.network_inputs = [self.address, self.helper_entry]
-        for name, variable in [("允许局域网 / 本机", self.lan), ("允许加密中继", self.relay)]:
-            check = tk.Checkbutton(
-                row, text=name, variable=variable, bg="white", fg=INK, activebackground="white"
-            )
-            check.pack(side="left", padx=(0, 8))
-            self.network_inputs.append(check)
-        self.host_btn = button(parent, "A   创建一次性邀请", self._host, True)
-        self.host_btn.pack(fill="x", pady=5)
-        label(parent, "私发邀请，10 分钟内限用一次", MUTED, 13).pack(fill="x")
+        label(row, "01   组队", INK, 17, True).pack(side="left")
+        self.settings_btn = button(row, "网络设置", self._toggle_settings)
+        self.settings_btn.pack(side="right")
         row = panel(parent)
-        row.pack(fill="x", pady=4)
-        self.copy_btn = button(row, "复制", self._copy)
-        self.copy_btn.pack(side="right", padx=(6, 0))
+        row.pack(fill="x", pady=(7, 5))
+        for title, local in [("异地组队", False), ("同一局域网", True)]:
+            radio = tk.Radiobutton(
+                row,
+                text=title,
+                variable=self.lan,
+                value=local,
+                bg="white",
+                fg=INK,
+                activebackground="white",
+                selectcolor="white",
+                highlightthickness=0,
+            )
+            radio.pack(side="left", padx=(0, 12))
+            self.network_inputs.append(radio)
+        self.normal = main = panel(parent)
+        main.pack(fill="x")
+        info = panel(main, PAPER, padx=10, pady=7)
+        info.pack(fill="x")
+        label(info, self.network_hint, TEAL, 13, True, wraplength=295, height=2).pack(fill="x")
+        label(main, "我来创建", INK, 16, True).pack(fill="x", pady=(12, 2))
+        label(main, "先在右侧选模型，再把邀请私发给伙伴。", MUTED, 13).pack(fill="x")
+        label(main, "有助连码时粘贴到这里", MUTED, 13).pack(fill="x", pady=(6, 2))
+        self.helper_entry = ttk.Entry(main, textvariable=self.helpers, show="●", font=(FONT, -14))
+        self.helper_entry.pack(fill="x", ipady=2)
+        self.network_inputs.append(self.helper_entry)
+        self.host_btn = button(main, "创建一次性邀请", self._host, True)
+        self.host_btn.pack(fill="x", pady=(6, 0))
+        self.invite_title = tk.StringVar(parent, "我有邀请")
+        label(main, self.invite_title, INK, 16, True).pack(fill="x", pady=(14, 2))
+        self.join_tip = tk.StringVar(parent, "粘贴伙伴的邀请，或直接从剪贴板加入。")
+        label(main, self.join_tip, MUTED, 13).pack(fill="x")
+        row = panel(main)
+        row.pack(fill="x", pady=5)
+        self.copy_btn = button(row, "复制邀请", self._copy, True)
         self.invite_entry = ttk.Entry(
             row, textvariable=self.invite, show="●", width=1, font=(FONT, -14)
         )
         self.invite_entry.pack(fill="x", expand=True, ipady=1, pady=2)
-        self.join_btn = button(parent, "B   粘贴邀请后加入", self._join)
+        self.join_btn = button(main, "粘贴邀请并加入", self._join)
         self.join_btn.pack(fill="x")
-        area = panel(parent, PAPER, padx=10, pady=6)
-        area.pack(fill="x", pady=(10, 0))
+        self.validity = tk.StringVar(parent)
+        label(main, self.validity, MUTED, 13).pack(fill="x", pady=6)
+        self.settings = area = panel(parent)
+        label(area, "本机 IP   ·   默认自动选择", INK, 14, True).pack(fill="x")
+        self.address = ttk.Combobox(
+            area, textvariable=self.bind_ip, font=(FONT, -14), state="readonly"
+        )
+        self.address.bind("<<ComboboxSelected>>", self._selected_address)
+        self.address.pack(fill="x", ipady=1, pady=4)
+        label(area, "127.0.0.1 和 ::1 仅用于本机自测。", MUTED, 13).pack(fill="x")
+        row = panel(area)
+        row.pack(fill="x", pady=5)
+        label(row, "UDP 端口", INK, 14, True).pack(side="left")
+        self.port_box = ttk.Entry(row, textvariable=self.port, width=7, font=(FONT, -14))
+        self.port_box.pack(side="left", padx=8)
+        self.reset_btn = button(row, "恢复自动选择", self._reset_network)
+        self.reset_btn.pack(side="right")
+        label(area, f"推荐 {_PORT}，占用时自动换端口。", MUTED, 13).pack(fill="x")
+        check = tk.Checkbutton(
+            area,
+            text="直连失败时允许加密中继",
+            variable=self.relay,
+            bg="white",
+            fg=INK,
+            activebackground="white",
+        )
+        check.pack(anchor="w", pady=5)
+        self.network_inputs.extend([self.port_box, self.reset_btn, check])
+        area = panel(area, PAPER, padx=10, pady=9)
+        area.pack(fill="x", pady=(6, 0))
         label(area, "自愿提供 CC 助连", INK, 15, True).pack(fill="x")
         label(area, "仅协助会合和转发密文，不加入推理。", MUTED, 13).pack(fill="x")
         self.limit_pairs = tk.StringVar(parent, "8")
@@ -251,6 +302,81 @@ class _PairedWindow:
             label(row, text, MUTED, 12).pack(side="left", padx=(2, 7))
         self.assist_btn = button(area, "开启助连并生成助连码", self._assist)
         self.assist_btn.pack(fill="x")
+        self.lan.trace_add("write", self._switch_network)
+        self.helpers.trace_add("write", self._helper_changed)
+        self._refresh_addresses()
+
+    def _toggle_settings(self):
+        self._advanced = not self._advanced
+        if self._advanced:
+            self._refresh_addresses()
+            self.normal.pack_forget()
+            self.settings.pack(fill="x")
+            self.settings_btn.configure(text="返回组队")
+        else:
+            self.settings.pack_forget()
+            self.normal.pack(fill="x")
+            self.settings_btn.configure(text="网络设置")
+            self._network_hint()
+
+    def _selected_address(self, _event):
+        self._manual_ip = self.bind_ip.get()
+        self._network_hint()
+
+    def _reset_network(self):
+        self._manual_ip = ""
+        self.port.set(str(_PORT))
+        self.bind_ip.set("")
+        self._refresh_addresses()
+        self.status.set("已重新检测网络并恢复推荐端口。")
+
+    def _switch_network(self, *_):
+        self._manual_ip = ""
+        self._refresh_addresses()
+        if self.model:
+            self._model_status()
+
+    def _helper_changed(self, *_):
+        self._network_hint()
+        if self.model and not self.network:
+            self._model_status()
+
+    def _refresh_addresses(self):
+        local = self.lan.get()
+        addresses = _addresses()
+        mode = "lan" if local else "wan"
+        choices = [ip for ip in addresses if scope(ip) == mode]
+        selected = pick_address(addresses, mode)
+        if local:
+            choices += ["127.0.0.1", "::1"]
+            if self.bind_ip.get() in ("127.0.0.1", "::1"):
+                selected = self.bind_ip.get()
+        if self._manual_ip in choices:
+            selected = self._manual_ip
+        elif not local and not selected:
+            # Display the real network adapter, never issue a private Internet invitation.
+            selected = pick_address(addresses, "lan")
+            choices = [ip for ip in addresses if scope(ip) == "lan"]
+        self.address.configure(values=choices)
+        self.bind_ip.set(selected or "")
+        self._network_hint()
+
+    def _network_hint(self):
+        ip = self.bind_ip.get()
+        if self.helpers.get().strip():
+            text = "已填助连码。程序会自动选择发出连接的网卡，优先尝试直连。"
+        elif self.lan.get():
+            if not ip:
+                text = "未检测到局域网。请连接同一网络，再重新检测。"
+            elif scope(ip) == "loopback":
+                text = "本机自测模式。其他电脑无法加入。"
+            else:
+                text = "已自动选择局域网。请让伙伴连接同一个网络。"
+        elif ip and scope(ip) == "wan":
+            text = "已自动选择公网地址。直连失败时，可用助连码重试。"
+        else:
+            text = "异地创建需要助连码，也可让伙伴创建。收到邀请可直接加入。"
+        self.network_hint.set(text)
 
     def _workspace(self, parent):
         self.fingerprint = tk.StringVar(parent)
@@ -374,12 +500,28 @@ class _PairedWindow:
         idle = not self.network and not self.inspection and not self.closing
         active = bool(self.network or self.inspection) and not self.stopping
         enable(self.stop_btn, active)
+        enable(self.settings_btn, idle)
+        self.address.configure(state="readonly" if idle else "disabled")
+        self.validity.set(
+            "助连码可在本次服务期间重复使用。"
+            if self.role == "assist"
+            else "邀请 10 分钟内有效，只能使用一次。"
+        )
         for widget in self.network_inputs:
             enable(widget, idle)
         self.invite_entry.configure(state="normal" if idle else "readonly")
         enable(self.join_btn, idle)
         enable(self.assist_btn, idle)
-        enable(self.copy_btn, active and self.role in ("head", "assist") and self.invite.get())
+        offering = active and self.role in ("head", "assist") and self.invite.get()
+        enable(self.copy_btn, offering)
+        if offering:
+            helper = self.role == "assist"
+            self.invite_title.set("分享助连码" if helper else "邀请伙伴")
+            self.copy_btn.configure(text="复制助连码" if helper else "复制邀请")
+            self.copy_btn.pack(side="right", before=self.invite_entry, padx=(6, 0))
+        else:
+            self.copy_btn.pack_forget()
+            self.invite_title.set("我有邀请" if idle else "组队进度")
         enable(self.cut_box, idle)
         enable(
             self.choose_btn,
@@ -420,11 +562,49 @@ class _PairedWindow:
         enable(self.ask_btn, active and self.ready and not self.busy)
 
     def _bind(self, helpers=""):
-        value = self.bind_ip.get().strip()
-        ip, _ = bind_address(value, wildcard=bool(helpers))
-        if ip not in ("0.0.0.0", "::") and scope(ip) != "wan" and not self.lan.get():
-            raise ValueError("使用本机或私网地址前，请勾选「允许局域网 / 本机」。")
-        return value
+        local = self.lan.get()
+        if self.bind_ip.get() in ("127.0.0.1", "::1") and not local:
+            raise ValueError("本机自测请先选择「同一局域网」，再到网络设置选择自测地址。")
+        self._refresh_addresses()
+        ip = self.bind_ip.get()
+        raw = self.port.get().strip() or str(_PORT)
+        if (
+            not raw.isascii()
+            or not raw.isdecimal()
+            or len(raw) > 5
+            or not 1024 <= int(raw) <= 65535
+        ):
+            raise ValueError("端口应为 1024 到 65535 之间的整数，请到网络设置恢复自动选择。")
+        if helpers:
+            codes = helpers.replace(",", " ").replace("，", " ").split()
+            if len(helpers) > 1024 or not 1 <= len(codes) <= 4:
+                raise ValueError("请粘贴 1 到 4 个助连码，用空格隔开。")
+            try:
+                contacts = [parse_helper(code)[0][0] for code in codes]
+            except ValueError:
+                raise ValueError("这里需要 CC-H1 助连码。收到 CC-P1 邀请请直接加入。") from None
+            if len({":" in host for host in contacts}) != 1:
+                raise ValueError("这些助连码使用不同网络类型，请先只留一个助连码。")
+            if local:
+                if not ip or any(scope(host) != scope(ip) for host in contacts):
+                    raise ValueError("请使用同一局域网的助连码，公网助连码请切换到异地组队。")
+                family = 6 if ":" in contacts[0] else 4
+                if (":" in ip) != (family == 6):
+                    ip = pick_address(list(self.address["values"]), scope(ip), family)
+                    if not ip:
+                        raise ValueError("当前网络不支持此助连码，请换一个。")
+            else:
+                if any(scope(host) != "wan" for host in contacts):
+                    raise ValueError("异地组队不能使用局域网或本机助连码。请联系公网助连节点。")
+                # Only an authenticated rendezvous may use automatic outbound routing.
+                ip = "::" if ":" in contacts[0] else "0.0.0.0"
+        elif local and not ip:
+            raise ValueError("未检测到局域网，请连接同一网络后重试。")
+        elif not local and (not ip or scope(ip) != "wan"):
+            raise ValueError("此网络没有可直接使用的公网地址。请粘贴助连码，或让伙伴创建邀请。")
+        if int(raw) == _PORT:
+            return ip
+        return f"[{ip}]:{int(raw)}" if ":" in ip else f"{ip}:{int(raw)}"
 
     def _host(self):
         helpers = self.helpers.get().strip()
@@ -432,12 +612,36 @@ class _PairedWindow:
             address = self._bind(helpers)
         except ValueError as error:
             self.status.set(str(error))
+            if not helpers:
+                self.helper_entry.focus_set()
             return
         self.invite.set("")
         self._start("head", address, helpers, self.model, self._cut())
 
     def _join(self):
         invitation = self.invite.get().strip()
+        if not invitation:
+            try:
+                invitation = self.window.clipboard_get().strip()
+            except tk.TclError:
+                invitation = ""
+        if invitation.startswith("CC-H1."):
+            self.status.set("这是助连码。创建者可粘贴到上方助连码框。加入请使用伙伴的 CC-P1 邀请。")
+            return
+        try:
+            network = peer.invitation_scope(invitation)
+        except ValueError:
+            self.status.set("未找到完整邀请。请复制伙伴发来的 CC-P1 开头的邀请，再点加入。")
+            return
+        except PermissionError as error:
+            self.status.set(str(error))
+            return
+        if network != "wan" and not self.lan.get():
+            self.status.set("这是本机或局域网邀请。确认在同一网络后，选择「同一局域网」再加入。")
+            return
+        if network == "wan" and self.lan.get():
+            self.status.set("这是公网邀请。请切换到「异地组队」再加入。")
+            return
         self.invite.set("")
         self._start("tail", invitation, "", None, None)
 
@@ -462,7 +666,11 @@ class _PairedWindow:
         try:
             bind = self._bind()
         except ValueError as error:
-            self.status.set(str(error))
+            self.status.set(
+                "提供公网助连需要可达的公网地址。你仍可返回组队，使用别人的邀请或助连码。"
+                if "公网地址" in str(error)
+                else str(error)
+            )
             return
         try:
             values = [int(v.get()) for v in (self.limit_pairs, self.limit_mib, self.limit_minutes)]
@@ -472,6 +680,8 @@ class _PairedWindow:
             self.status.set("助连限额为 1–128 组、每组 1–65536 MiB、1–1440 分钟。")
             return
         self.invite.set("")
+        if self._advanced:
+            self._toggle_settings()
         self.role = "assist"
         self.status.set("正在开启 CC 助连…")
         self.network = _Activity(self.events, _Activity.assist, bind, *values)
@@ -515,7 +725,19 @@ class _PairedWindow:
         elif self.offer:
             self.status.set("请按约定的 SHA-256 选择本机文件，再确认共享。")
         elif self.model:
-            self.status.set("本地文件已校验。请设置层数并创建邀请，或粘贴邀请加入。")
+            ip = self.bind_ip.get()
+            if (
+                not self.lan.get()
+                and not self.helpers.get().strip()
+                and (not ip or scope(ip) != "wan")
+            ):
+                self.status.set(
+                    "模型已校验。异地创建请先填助连码，或让伙伴创建邀请。同一网络请点「同一局域网」。"
+                )
+            elif self.lan.get() and not ip:
+                self.status.set("模型已校验。请先连接局域网，再创建邀请。")
+            else:
+                self.status.set("模型已校验，已按显存预选层数。核对后即可创建邀请。")
 
     def _set_output(self, value):
         self.output.configure(state="normal")
@@ -539,16 +761,26 @@ class _PairedWindow:
             self._model_status()
             if m.context < 2048 or not self.capacity:
                 self.status.set("本机不满足 2048 上下文或 Vulkan 显存要求，无法共享。")
+        elif kind == "port":
+            extra = (
+                "，推荐端口被占用，已自动切换"
+                if (value != _PORT and self.port.get().strip() in ("", str(_PORT)))
+                else ""
+            )
+            self.network_hint.set(f"已使用 UDP {value}{extra}。无需把端口发给伙伴。")
         elif kind == "invite":
             self.invite.set(value)
             if self.role == "assist":
+                self.join_tip.set("助连码已生成，请复制给创建者。")
                 self.route.set("正在提供 CC 助连")
                 self.status.set("助连已开启。复制助连码交给创建者，达到时限或点击停止即关闭。")
             else:
+                self.join_tip.set("邀请已生成，请复制并私发给伙伴。")
                 self.route.set("A   ·   等待伙伴")
                 self.status.set("邀请已生成，请复制并私发给伙伴。10 分钟内限用一次。")
         elif kind == "linked":
             route, fingerprint, device = value
+            self.join_tip.set("连接已建立，请在右侧核对配对指纹。")
             self.route.set(("A   ·   " if self.role == "head" else "B   ·   ") + route)
             self.fingerprint.set(fingerprint)
             self.peer_id.set(f"伙伴设备  …{device}")
@@ -567,6 +799,7 @@ class _PairedWindow:
             self.status.set("正在复核两端授权并加载分层引擎，试算成功后方可提问…")
         elif kind == "ready":
             self.ready = True
+            self.join_tip.set("已完成组队，双方可以轮流提问。")
             self.status.set("双端试算通过。上下文 2048，每次最多生成 256 个 Token。")
         elif kind == "busy":
             self.busy = True
@@ -596,6 +829,8 @@ class _PairedWindow:
                 self.local.set("未选择可用的 GGUF")
         elif activity is self.network:
             self.network = self.role = self.offer = None
+            self.join_tip.set("粘贴伙伴的邀请，或直接从剪贴板加入。")
+            self._network_hint()
             self.route.set(_OFFLINE)
             for var in (self.invite, self.code, self.fingerprint, self.peer_id, self.expected):
                 var.set("")
@@ -607,7 +842,8 @@ class _PairedWindow:
             self.confirming = self.sharing = self.busy = self.ready = False
             self.status.set(
                 "已达到提问次数上限，显卡已释放。最后一条回答保留至下次连接或关闭窗口。"
-                if keep else "本次连接或助连已结束，重新连接需要新邀请。"
+                if keep
+                else "本次连接或助连已结束，重新连接需要新邀请。"
             )
         if message:
             self.status.set(message)

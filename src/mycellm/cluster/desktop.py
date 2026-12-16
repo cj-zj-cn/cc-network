@@ -12,6 +12,7 @@ from tkinter import filedialog, messagebox, simpledialog, ttk
 from tkinter.scrolledtext import ScrolledText
 
 from . import desktop_settings as settings
+from . import peer_addresses
 from .engine import Model
 from .session import Answer, Entry, Route, Session
 
@@ -225,21 +226,56 @@ class ShareDialog(Dialog):
 
 
 class Choice(Dialog):
-    def __init__(self, parent, title, hint, choices, editable=False):
-        self.hint, self.choices, self.editable = hint, choices, editable
+    def __init__(self, parent, title, hint, choices):
+        self.hint, self.choices = hint, choices
         super().__init__(parent, title)
 
     def body(self, parent):
         tk.Label(parent, text=self.hint, justify="left", wraplength=440).pack(padx=12, pady=10)
-        self.box = ttk.Combobox(
-            parent, values=self.choices, width=46, state="normal" if self.editable else "readonly"
-        )
+        self.box = ttk.Combobox(parent, values=self.choices, width=46, state="readonly")
         self.box.current(0)
         self.box.pack(padx=12, pady=8)
         return self.box
 
     def apply(self):
         self.result = self.box.get().strip()
+
+
+class CreateDialog(Choice):
+    action = "创建小组"
+
+    def __init__(self, parent, addresses):
+        preferred = peer_addresses.pick_address(addresses, "lan", 4)
+        if preferred:
+            self.targets = {f"自动选择（推荐）  ·  本机 IP  {preferred}": preferred}
+            for ip in addresses:
+                if ip != preferred and peer_addresses.pick_address([ip], "lan", 4):
+                    self.targets[f"其他局域网地址  ·  {ip}"] = ip
+        else:
+            self.targets = {"未找到局域网地址，请连接可信私网后重新创建": None}
+        self.targets["仅本机自测（其他电脑无法加入）"] = "127.0.0.1"
+        hint = (
+            "仅用于可信局域网。公网组队请用主窗口顶部的「原生双机推理」。\n\n"
+            "确认后启动加密监听，端口由系统自动分配。创建后点击「复制邀请」，私下发给伙伴。\n\n"
+            + RISK
+        )
+        super().__init__(parent, "创建私有小组", hint, list(self.targets))
+
+    def buttonbox(self):
+        super().buttonbox()
+        self.box.bind("<<ComboboxSelected>>", self.update_action)
+        self.update_action()
+
+    def update_action(self, event=None):
+        ip = self.targets.get(self.box.get())
+        self.confirm.configure(text="本机自测" if ip == "127.0.0.1" else self.action)
+        enable(self.confirm, ip is not None)
+
+    def validate(self):
+        return self.targets.get(self.box.get()) is not None
+
+    def apply(self):
+        self.result = self.targets[self.box.get()]
 
 
 async def connect(session, action, value):
@@ -409,9 +445,11 @@ class Lobby:
     def _welcome(self):
         self.welcome = area = panel(self.main, padx=15, pady=9)
         label(area, "与信任的伙伴一起运行模型", INK, 24, True).pack(fill="x", pady=(6, 4))
-        label(area, "同一模型可组成多个小组。每次提问选择一组已验证的设备。", MUTED).pack(fill="x")
+        label(area, "私有小组仅限可信局域网。公网组队请点顶部的「原生双机推理」。", MUTED).pack(
+            fill="x"
+        )
         for num, title, hint in [
-            ("01", "加入或创建小组", "从左侧输入一次性邀请。作为创建者，请选定本机的私网地址。"),
+            ("01", "加入或创建小组", "从左侧粘贴一次性邀请，或创建小组后复制邀请发给伙伴。"),
             (
                 "02",
                 "选择模型",
@@ -725,7 +763,7 @@ class Lobby:
         self._select_group(profile or self.directory / token_hex(12))
         errors = {
             "join": "加入失败，请检查网络、邀请是否有效或已使用。",
-            "create": "创建失败，请指定本机的私网 IPv4，或用 127.0.0.1 自测。",
+            "create": "创建失败，请检查局域网连接，再点「创建私有小组」重新检测。",
             "resume": "重连失败，请检查原地址、创建者是否在线或成员资格是否有效。",
         }
         self.status.set("正在建立加密连接…")
@@ -764,16 +802,19 @@ class Lobby:
         self.probe()
 
     def create_dialog(self):
-        ip = Choice(
-            self.root,
-            "创建私有小组",
-            RISK + "\n\n输入本机的私网 IPv4，可在 Windows 网络属性中查看。\n"
-            "127.0.0.1 仅供本机自测，其他电脑无法加入。\n确定后在指定地址启动加密监听。",
-            ["127.0.0.1"],
-            True,
-        ).result
+        self._action(
+            asyncio.to_thread(peer_addresses.local_addresses),
+            self._confirm_create,
+            "未能检测到本机地址，请检查局域网连接后重试。",
+            "正在检测本机局域网地址…",
+        )
+
+    def _confirm_create(self, addresses):
+        ip = CreateDialog(self.root, addresses).result
         if ip:
             self.create(ip)
+        else:
+            self.status.set("已取消创建小组。")
 
     def create(self, ip):
         self._open("create", ip)

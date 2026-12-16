@@ -192,9 +192,9 @@ class _Endpoint(asyncio.DatagramProtocol):
         await asyncio.gather(self.transport.reader, *self.tasks, return_exceptions=True)
 
 
-def _open(bind):
+def _open(bind, *, preferred_port=0):
     endpoint = _Endpoint()
-    UDP(bind, endpoint)
+    UDP(bind, endpoint, preferred_port=preferred_port)
     return endpoint
 
 
@@ -244,6 +244,7 @@ class Link:
 class Host:
     def __init__(self, endpoint, key):
         self._endpoint = endpoint
+        self.local_address = endpoint.address
         self._pin = hashlib.sha256(key.public_key().public_bytes_raw()).digest()
         self._secret = secrets.token_bytes(32)
         self._ready = asyncio.Event()
@@ -330,7 +331,7 @@ class Host:
         await self._endpoint.shutdown()
 
 
-async def host(bind: str, helper: str = "", *, allow_relay=True) -> Host:
+async def host(bind: str, helper: str = "", *, allow_relay=True, preferred_port=0) -> Host:
     local = bind_address(bind, wildcard=bool(helper))
     if helper:
         address, pin = parse_helper(helper)
@@ -341,7 +342,7 @@ async def host(bind: str, helper: str = "", *, allow_relay=True) -> Host:
         ):
             raise PermissionError("助连节点与本机地址不匹配")
     key = device_key()
-    endpoint = _open(local)
+    endpoint = _open(local, preferred_port=preferred_port)
     owner = Host(endpoint, key)
     try:
         extra = ()
@@ -375,10 +376,20 @@ async def _dial(endpoint, code, address, timeout):
         raise
 
 
-async def join(invite: str, *, allow_lan=False, allow_relay=True) -> Link:
+def invitation_scope(invite: str) -> str:
+    """Validate a pasted code without generating keys or opening a socket."""
+    return scope(_valid_invite(invite).address[0])
+
+
+def _valid_invite(invite: str) -> _Invite:
     code = _Invite.parse(invite)
     if time() >= code.expires:
-        raise PermissionError("邀请已过期")
+        raise PermissionError("邀请已过期，请让伙伴重新创建邀请。")
+    return code
+
+
+async def join(invite: str, *, allow_lan=False, allow_relay=True) -> Link:
+    code = _valid_invite(invite)
     address = code.address
     network = scope(address[0])
     if network != "wan" and not allow_lan:

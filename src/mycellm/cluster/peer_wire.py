@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import errno
 import hashlib
 import ipaddress
 import secrets
@@ -38,6 +39,7 @@ def scope(ip: str) -> str:
         "%" in ip
         or addr.is_multicast
         or addr.is_link_local
+        or getattr(addr, "is_site_local", False)
         or addr.is_unspecified
         or addr.is_reserved
         and not addr.is_loopback
@@ -125,7 +127,7 @@ class UDP:
     from an unanswered probe, and discard queued close packets on shutdown.
     """
 
-    def __init__(self, bind, protocol):
+    def __init__(self, bind, protocol, *, preferred_port=0):
         self._sock = socket.socket(
             socket.AF_INET6 if ":" in bind[0] else socket.AF_INET, socket.SOCK_DGRAM
         )
@@ -134,7 +136,16 @@ class UDP:
                 self._sock.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
             self._sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 1024 * 1024)
             self._sock.setblocking(False)
-            self._sock.bind(bind)
+            if preferred_port and not bind[1]:
+                # Retry only a local bind conflict, never a handshake or a fixed port.
+                try:
+                    self._sock.bind((bind[0], preferred_port))
+                except OSError as exc:
+                    if exc.errno not in (errno.EADDRINUSE, errno.EACCES, 10048, 10013):
+                        raise
+                    self._sock.bind(bind)
+            else:
+                self._sock.bind(bind)
             self.address = self._sock.getsockname()[:2]
             protocol.connection_made(self)
             self.reader = asyncio.create_task(self._read(protocol))

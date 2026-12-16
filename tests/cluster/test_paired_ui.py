@@ -95,12 +95,104 @@ def test_controls_fit_minimum_size(tk_root, windows):
     view.window.geometry(f"{width}x{height}")
     view.window.deiconify()
     tk_root.update()
-    for control in (view.assist_btn, view.ask_btn, view.confirm_btn, view.host_btn, view.stop_btn):
+    for control in (view.join_btn, view.ask_btn, view.confirm_btn, view.host_btn, view.stop_btn):
         assert control.winfo_height() >= control.winfo_reqheight()
         assert control.winfo_width() >= control.winfo_reqwidth()
+    assert not view.address.winfo_ismapped()
+    view.settings_btn.invoke()
+    tk_root.update()
+    for control in (view.assist_btn, view.address, view.port_box, view.settings_btn):
+        assert control.winfo_ismapped()
+        assert control.winfo_height() >= control.winfo_reqheight()
 
 
-def test_quota_releases_workers_but_keeps_last_answer(tk_root, windows, model, workers, monkeypatch):
+def test_auto_address_never_advertises_lan_as_internet(windows, monkeypatch):
+    monkeypatch.setattr(paired_ui, "_addresses", lambda: ["192.168.1.15"])
+    view = windows()
+    assert view.port.get() == "47681" and view.bind_ip.get() != "127.0.0.1"
+    with pytest.raises(ValueError, match="助连码"):
+        view._bind()
+    view.lan.set(True)
+    assert view.bind_ip.get() == "192.168.1.15"
+    assert view._bind() == "192.168.1.15"
+    view.port.set("80")
+    with pytest.raises(ValueError, match="端口"):
+        view._bind()
+    view.port.set("58000")
+    assert view._bind() == "192.168.1.15:58000"
+    view.lan.set(False)
+    with pytest.raises(ValueError, match="助连码"):
+        view._bind()
+
+
+def test_wan_selection_helper_and_wrong_codes(windows, monkeypatch):
+    from mycellm.cluster.peer_wire import pack_address
+
+    monkeypatch.setattr(paired_ui, "_addresses", lambda: ["192.168.2.9", "2606:4700::1001"])
+    view = windows()
+    assert view.bind_ip.get() == "2606:4700::1001"
+    view.port.set("58000")
+    assert view._bind() == "[2606:4700::1001]:58000"
+
+    def helper(ip):
+        return "CC-H1." + pack_address((ip, 58001)).hex() + "." + "ab" * 32
+
+    assert view._bind(helper("1.1.1.1")) == "0.0.0.0:58000"
+    with pytest.raises(ValueError, match="局域网"):
+        view._bind(helper("192.168.2.1"))
+    with pytest.raises(ValueError, match="助连码"):
+        view._bind("CC-P1.wrong")
+    view.invite.set(helper("1.1.1.1"))
+    view.join_btn.invoke()
+    assert view.network is None and "助连码" in view.status.get()
+    view.invite.set("not an invitation")
+    view.join_btn.invoke()
+    assert view.network is None and "邀请" in view.status.get()
+
+
+def test_refresh_preserves_chosen_network_and_prevents_stale_bind(windows, monkeypatch):
+    addresses = ["10.0.0.9", "192.168.1.15"]
+    monkeypatch.setattr(paired_ui, "_addresses", lambda: addresses.copy())
+    view = windows()
+    view.lan.set(True)
+    assert view.bind_ip.get() == "10.0.0.9"
+    addresses.pop(0)
+    assert view._bind() == "192.168.1.15"
+    addresses.clear()
+    with pytest.raises(ValueError, match="局域网"):
+        view._bind()
+    assert not view.bind_ip.get()
+
+
+def test_clipboard_join_is_user_initiated_and_never_reuses_a_stale_code(windows, monkeypatch):
+    from mycellm.cluster import peer
+
+    view = windows()
+    code = peer._Invite(b"a" * 32, b"b" * 32, int(time.time()) + 60, ("10.1.1.8", 47681)).encode()
+    calls = []
+    monkeypatch.setattr(view.window, "clipboard_get", lambda: code)
+    monkeypatch.setattr(view, "_start", lambda *args: calls.append(args))
+    view.join_btn.invoke()
+    assert not calls and "同一局域网" in view.status.get()
+    view.lan.set(True)
+    view.join_btn.invoke()
+    assert calls == [("tail", code, "", None, None)]
+    assert not view.invite.get() and code not in view.status.get()
+
+
+def test_internet_creation_status_requires_helper_when_only_private(windows, monkeypatch, model):
+    monkeypatch.setattr(paired_ui, "_addresses", lambda: ["192.168.1.14"])
+    view = windows()
+    view.model = model
+    view._model_status()
+    assert "助连码" in view.status.get()
+    view._host()
+    assert not view.network and not view.invite.get()
+
+
+def test_quota_releases_workers_but_keeps_last_answer(
+    tk_root, windows, model, workers, monkeypatch
+):
     from mycellm.cluster import paired
 
     monkeypatch.setattr(paired, "MAX_JOBS", 1)

@@ -157,7 +157,7 @@ class Helper(Server):
 
 
 async def assist(
-    bind: str, *, max_pairs=8, max_bytes=256 * 1024 * 1024, max_seconds=3600
+    bind: str, *, max_pairs=8, max_bytes=256 * 1024 * 1024, max_seconds=3600, preferred_port=0
 ) -> Helper:
     """Open a pinned, voluntary helper with per-room traffic and lifetime budgets."""
     if not all(type(n) is int and n > 0 for n in (max_pairs, max_bytes, max_seconds)):
@@ -166,5 +166,5 @@ async def assist(
         raise ValueError("超出助连节点连接数或时长限制")
     address = bind_address(bind)
     helper = Helper(Ed25519PrivateKey.generate(), max_pairs, max_bytes, max_seconds)
-    UDP(address, helper)
+    UDP(address, helper, preferred_port=preferred_port)
     return helper

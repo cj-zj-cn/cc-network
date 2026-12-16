@@ -1,11 +1,58 @@
 """Choose reachable, pinned helpers without giving a failed relay a live invitation."""
 
 import asyncio
+import errno
 
 import pytest
 
 from mycellm.cluster import peer_routes
 from mycellm.cluster.peer import _Invite, assist, join
+
+
+async def test_fixed_port_conflict_with_helper_is_not_a_remote_failure(tmp_path, monkeypatch):
+    from mycellm.cluster.peer_helper import parse_helper
+
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+    helper = await assist("127.0.0.1")
+    try:
+        (_, port), _ = parse_helper(helper.address)
+        with pytest.raises(OSError) as failure:
+            await peer_routes.choose_host(f"127.0.0.1:{port}", helper.address)
+        assert failure.value.errno in (errno.EADDRINUSE, errno.EACCES, 10048, 10013)
+    finally:
+        await helper.close()
+
+
+async def test_preferred_port_is_used_then_conflict_invites_real_fallback(tmp_path, monkeypatch):
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+    first = await assist("127.0.0.1")
+    try:
+        from mycellm.cluster.peer_helper import parse_helper
+
+        (_, port), _ = parse_helper(first.address)
+        owner = await peer_routes.choose_host("127.0.0.1", preferred_port=port)
+        try:
+            bound = _Invite.parse(owner.invite).address
+            assert bound == owner.local_address and bound[1] not in (port, 0)
+            b, a = await asyncio.gather(join(owner.invite, allow_lan=True), owner.accept())
+            await b.close()
+            await a.close()
+        finally:
+            await owner.close()
+        other = await assist("127.0.0.1", preferred_port=port)
+        try:
+            assert parse_helper(other.address)[0][1] not in (port, 0)
+        finally:
+            await other.close()
+    finally:
+        await first.close()
+    owner = await peer_routes.choose_host("127.0.0.1", preferred_port=port)
+    try:
+        assert _Invite.parse(owner.invite).address == ("127.0.0.1", port)
+        with pytest.raises(OSError):
+            await peer_routes.choose_host(f"127.0.0.1:{port}")
+    finally:
+        await owner.close()
 
 
 async def test_peer_rank_real_candidates_and_release_unused_room(monkeypatch, tmp_path):
@@ -94,7 +141,7 @@ async def test_peer_rank_cancel_during_cleanup_closes_winner(monkeypatch):
         async def close(self):
             closed.set()
 
-    async def select(bind, code, *, allow_relay):
+    async def select(bind, code, *, allow_relay, preferred_port):
         if code == helper.address:
             return Owner()
         try:
