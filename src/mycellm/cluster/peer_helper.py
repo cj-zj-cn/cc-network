@@ -12,6 +12,7 @@ from time import monotonic
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
+from . import pool_exchange
 from .peer_wire import (
     ADDRESS,
     ASSIST,
@@ -152,6 +153,8 @@ class Helper(Server):
         self._allow_relay = allow_relay
         self._advertised = advertised
         self._operator_public = key.public_key() if operator else None
+        self._operator_key = key if operator and allow_match else None
+        self.exchange = None
         self._rooms = {}
         self._tasks = set()
         self.bytes_forwarded = 0
@@ -163,6 +166,15 @@ class Helper(Server):
         self.seed = resolve_seed((address, self._pin))
         self.local_seed = (transport.address, self._pin) if self._advertised else self.seed
         self._scope = scope(address[0])
+        if self._operator_key and pool_exchange.valid_seed(self.seed):
+            self.exchange = pool_exchange.Exchange(self.seed, self._operator_key)
+            self.exchange.connection_made(transport)
+
+    def datagram_received(self, data, addr):
+        if self.exchange is not None and data.startswith(pool_exchange.PREFIX):
+            self.exchange.datagram_received(data, addr)
+        else:
+            super().datagram_received(data, addr)
 
     @property
     def address(self):
@@ -310,6 +322,8 @@ class Helper(Server):
     async def close(self):
         if not self._closed_helper:
             self._closed_helper = True
+            if self.exchange is not None:
+                self.exchange.close()
             for token in list(self._rooms):
                 self._drop(token)
             super().close()
