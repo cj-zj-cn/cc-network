@@ -1,4 +1,4 @@
-"""Single-window model browser. The public transport and settlement are not connected."""
+"""Single-window model browser with opt-in distributed inference."""
 
 from __future__ import annotations
 
@@ -13,6 +13,7 @@ import webbrowser
 
 from . import desktop_settings, hall_download, hall_local, runtime
 from .hall_catalog import Catalog, Preferences
+from .hall_share import SharePanel
 from .hall_widgets import (
     FONT,
     INK,
@@ -34,7 +35,7 @@ from .hall_widgets import (
 )
 
 AUTO = "自动选择（推荐）"
-TABS = {"global": "全球模型", "local": "本机模型", "downloads": "下载管理"}
+TABS = {"global": "全球模型", "local": "本机模型", "downloads": "下载管理", "share": "共享推理"}
 
 
 def size(n):
@@ -107,6 +108,7 @@ class Hall:
         self._directory_view()
         self._download_view()
         self._use_view()
+        self.share = SharePanel(self)
         self.search.trace_add("write", self._filter)
         self.percent.trace_add("write", lambda *_: self._capacity())
         self.navigate("global")
@@ -144,10 +146,15 @@ class Hall:
             )
             b.pack(fill="both", expand=True, pady=(3, 0))
             self.tabs[key] = (b, under)
-        label(top, "公共网络待接入", 13, "#cedee4").pack(side="right", padx=(5, 26))
+        self.network = tk.StringVar(top, "未共享")
+        label(top, self.network, 13, "#cedee4").pack(side="right", padx=(5, 26))
         dot = canvas(top, width=16, height=20)
         dot.pack(side="right")
-        dot.create_oval(4, 6, 12, 14, fill="#f2be73", outline="")
+        self.dot = dot
+        dot.create_oval(4, 6, 12, 14, fill="#f2be73", outline="", tags="network")
+        self.node_stop = action(
+            top, "停止发现节点", lambda: self.share.toggle_node(), "dark", padx=9, pady=5
+        )
 
     def _footer(self):
         bar = box(self.root, WHITE)
@@ -246,7 +253,7 @@ class Hall:
         row = box(gpu)
         row.pack(fill="x", pady=(6, 0))
         label(row, "使用空闲显存", 14, INK, True).pack(side="left")
-        action(
+        self.reset_btn = action(
             row,
             "恢复 85%",
             lambda: self.percent.set(85),
@@ -254,7 +261,8 @@ class Hall:
             padx=4,
             pady=1,
             font=(FONT, -12, "bold"),
-        ).pack(side="left", padx=10)
+        )
+        self.reset_btn.pack(side="left", padx=10)
         self.percent_text = label(row, "", 19, TEAL, True)
         self.percent_text.pack(side="right")
         self.slider = tk.Scale(
@@ -287,9 +295,10 @@ class Hall:
         self.blocks = canvas(gpu, width=1, height=11)
         self.blocks.pack(fill="x")
         self.blocks.bind("<Configure>", lambda _: self._capacity())
-        self.save_btn = action(gpu, "保存显存设置", self.save_budget, "teal", pady=6)
+        self.save_btn = action(gpu, "开始共享", lambda: self.share.toggle(), "teal", pady=6)
         self.save_btn.pack(side="bottom", fill="x", pady=(6, 0))
-        label(gpu, "仅保存到本机，暂不对外共享。", 12, MUTED).pack(side="bottom", fill="x")
+        self.share_hint = label(gpu, "加入公共算力池，伙伴可能接触推理内容。", 12, MUTED)
+        self.share_hint.pack(side="bottom", fill="x")
 
     def _download_view(self):
         self.download_page = area = box(self.content, padx=24, pady=20)
@@ -439,10 +448,10 @@ class Hall:
         self.use_title.pack(fill="x", pady=(5, 15))
         panel = box(area, PALE, padx=15, pady=12)
         panel.pack(fill="x")
-        label(panel, "公共网络待接入", 15, TEAL, True).pack(anchor="w")
+        label(panel, "双机共享推理", 15, TEAL, True).pack(anchor="w")
         label(
             panel,
-            "当前无法发起公网推理。接入后，使用模型无需本机显卡或下载文件。",
+            "在大厅选中模型后点「开始共享」，自动匹配使用相同 GGUF 的设备。联合试算通过后，双方均可提问。",
             13,
             INK,
             wraplength=515,
@@ -487,7 +496,7 @@ class Hall:
         self.chat_hint.configure(
             text=f"可在这台电脑上使用 Ollama 试聊    ·    {tag}"
             if tag
-            else "本机试聊需要已安装并识别的 Ollama 模型。单独的 GGUF 文件仅用于校验和估算层数。"
+            else "本机试聊需要已安装并识别的 Ollama 模型。共享推理使用本地 GGUF，无需 Ollama。"
         )
         self.chat_btn.configure(state="normal" if tag else "disabled")
 
@@ -544,6 +553,11 @@ class Hall:
         self._run(job, lambda emit: asyncio.run(respond(emit)))
 
     def navigate(self, key):
+        if self.share.job:
+            self.status.set("请先停止共享或助连，再切换模型。")
+            return
+        if self.page == "share" and key != "share":
+            self.share._write("")
         if self.chat_job:
             self.chat_job.set()
             self.chat_job = None
@@ -553,7 +567,7 @@ class Hall:
         self.chat_box.pack_forget()
         self.chat_btn.pack(anchor="w")
         self.send_btn.configure(state="normal")
-        for page in (self.list_page, self.download_page, self.use_page):
+        for page in (self.list_page, self.download_page, self.use_page, self.share.page):
             page.pack_forget()
         self.page = key
         if key in ("global", "local"):
@@ -570,10 +584,14 @@ class Hall:
             self.select(self.catalog.first)
             self.download_page.pack(fill="both", expand=True)
             self.status.set("当前支持自动下载 Qwen2.5 14B 的 Q4_K_M 版本。")
+        elif key == "share":
+            self.share.page.pack(fill="both", expand=True)
+            self.select(self.selected)
+            self.share.show()
         else:
             self.select(self.selected)
             self.use_page.pack(fill="both", expand=True)
-            self.status.set("公共网络尚未接入，当前仅支持已安装的本机 Ollama 模型试聊。")
+            self.status.set("共享推理需双方确认。仅本机试聊时不会开放网络连接。")
         for name, (btn, line) in self.tabs.items():
             active = name == (self.last_list if key == "use" else key)
             btn.configure(fg=MINT if active else "#b5c7ce")
@@ -612,10 +630,14 @@ class Hall:
             else "加载本机文件后可查看 SHA-256"
         )
         self.copy.configure(state="normal" if digest else "disabled")
-        self.use_button.configure(state="disabled" if self.page == "use" else "normal")
+        self.use_button.configure(
+            state="disabled" if self.page == "use" or self.share.job else "normal"
+        )
         self.source_button.configure(
             text="打开目录" if item.model else "下载模型" if item.automatic else "查看来源",
-            state="disabled" if self.page == "downloads" and not item.model else "normal",
+            state="disabled"
+            if self.share.job or (self.page == "downloads" and not item.model)
+            else "normal",
         )
         self._capacity()
         if self.page == "use":
@@ -697,7 +719,7 @@ class Hall:
 
     def save_budget(self):
         self.prefs.percent = self.percent.get()
-        self._save(f"已保存显存比例 {self.prefs.percent}%，未启动共享。")
+        self._save(f"已保存显存比例 {self.prefs.percent}%。")
 
     def choose_file(self):
         name = filedialog.askopenfilename(
@@ -765,6 +787,12 @@ class Hall:
                 key, kind, data = self.events.get_nowait()
             except Empty:
                 break
+            if key is self.share.job:
+                self.share.handle(kind, data)
+                continue
+            if key is self.share.node:
+                self.share.handle_node(kind, data)
+                continue
             if kind in ("done", "error"):
                 self.running.discard(key)
             if self.stopping.is_set():
@@ -787,13 +815,16 @@ class Hall:
                     self._write(data)
             else:
                 self._finish(key, kind == "done", data)
-        if self.stopping.is_set() and "download" not in self.running:
+        if self.stopping.is_set() and not self._cleanup_pending():
             self.root.destroy()
             return
         self.timer = self.root.after(60, self._drain)
 
     def _finish(self, key, ok, result):
-        if key == "probe":
+        if key == "export":
+            self.share.export_btn.configure(state="normal" if self.share.seed else "disabled")
+            self.status.set("联网版已导出，包含本机公网节点信息。" if ok else f"导出失败，{result}")
+        elif key == "probe":
             self.gpu = result if ok else None
             self.hardware.set(
                 self.gpu.name
@@ -854,12 +885,21 @@ class Hall:
             )
             self.probe()
 
+    def _cleanup_pending(self):
+        return (
+            self.share.job or self.share.node or self.running.intersection({"download", "export"})
+        )
+
     def close(self):
         self.stopping.set()
         self.cancel.set()
+        if self.share.job:
+            self.share.stop()
+        if self.share.node:
+            self.share.node.stop()
         if self.chat_job:
             self.chat_job.set()
-        if "download" in self.running:
+        if self._cleanup_pending():
             self.root.withdraw()
         else:
             self.root.after_cancel(self.timer)

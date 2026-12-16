@@ -11,7 +11,7 @@ import tempfile
 import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
-DOCUMENTS = ("LICENSE", "NOTICE", "WINDOWS.md")
+DOCUMENTS = ("LICENSE", "NOTICE", "WINDOWS.md", "UPnP-NOTICE.txt")
 
 
 def check_output(folder: Path, files, directories=()):

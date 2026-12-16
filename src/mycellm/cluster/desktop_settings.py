@@ -71,7 +71,7 @@ def check_drive(path):
             raise ValueError
 
 
-def read_model(path):
+def read_model(path, *, cancel=None):
     check_drive(path)
     if os.name == "nt":
         import stat
@@ -79,7 +79,7 @@ def read_model(path):
         for component in (*reversed(path.parents), path):
             if component.lstat().st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT:
                 raise ValueError
-    return inspect_model(path)
+    return inspect_model(path) if cancel is None else inspect_model(path, cancel=cancel)
 
 
 async def inspect_source(session, source):

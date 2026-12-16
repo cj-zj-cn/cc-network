@@ -7,10 +7,11 @@ import hashlib
 import re
 import secrets
 import struct
+import threading
 from contextlib import ExitStack
 from dataclasses import dataclass
 
-from . import desktop_settings, runtime, split_runtime
+from . import desktop_settings, hall_local, runtime, split_runtime
 from .gguf import Model
 from .peer import Link
 from .shard import Shard
@@ -25,6 +26,7 @@ SESSION_SECONDS = 1800
 JOB_SECONDS = 300
 _HEADER = struct.Struct("!4s32sIc")
 _OFFER = struct.Struct("!32sQHH16sQ")
+_BUDGET = struct.Struct("!32sH")  # model compatibility hash, available layers
 _BATCH = struct.Struct("!HH")
 _TOKEN = struct.Struct("!i")
 _VERSION = b"CCQ1"  # Qwen2 b13304, Vulkan, FP16 LE, greedy, fixed limits above
@@ -140,14 +142,76 @@ def _prompt(text):
     return text
 
 
+def _model_key(model: Model) -> bytes:
+    """Bind the full GGUF and split parameters without exposing local paths or names."""
+    shape = struct.pack(
+        f"!32sQHH16sQQ{model.layers}Q",
+        bytes.fromhex(model.digest),
+        model.size_bytes,
+        model.layers,
+        model.context,
+        model.quantization.encode("ascii"),
+        model.overhead_bytes,
+        model.cpu_embedding_bytes,
+        *model.layer_bytes,
+    )
+    return hashlib.sha256(shape).digest()
+
+
 class Paired:
     """One-use controller. All calls and event delivery run on the same asyncio loop."""
 
-    def __init__(self, link: Link, side: str, emit, *, model: Model | None = None, cut=None):
+    @classmethod
+    def auto(cls, link: Link, side: str, emit, model: Model, percent: int) -> Paired:
+        """Pin this Hall selection. Connecting grants no permission to load it."""
+        hall_local.budget(0, percent)
+        # Reject malformed selections before fixed-width packing can pad or
+        # truncate an identifier, or a zero layer size can reach capacity().
+        if not (
+            isinstance(model, Model)
+            and model.context == CONTEXT
+            and 2 <= model.layers <= 512
+            and re.fullmatch("[a-f0-9]{64}", model.digest)
+            and re.fullmatch("[A-Z0-9_]{1,16}", model.quantization)
+            and type(model.size_bytes) is int
+            and 24 <= model.size_bytes <= 1 << 40
+            and all(type(n) is int and n > 0 for n in (*model.layer_bytes, model.overhead_bytes))
+            and type(model.cpu_embedding_bytes) is int
+            and 0 <= model.cpu_embedding_bytes < model.overhead_bytes
+            and sum(model.layer_bytes) + model.overhead_bytes <= 1 << 42
+        ):
+            raise ValueError("需要支持 2048 上下文的完整 GGUF 模型")
+        return cls(link, side, emit, model=model, _percent=percent)
+
+    @classmethod
+    def pool(cls, link: Link, side: str, emit, model: Model, percent: int) -> Paired:
+        """Enroll an explicit Share request for the model authenticated by peer.match."""
+        if (
+            not isinstance(link, Link)
+            or not isinstance(model, Model)
+            or link.matched_digest != model.digest
+        ):
+            raise PermissionError("此连接未通过所选模型的算力池匹配验证")
+        session = cls.auto(link, side, emit, model, percent)
+        # Pool enrollment authorizes negotiation only. The normal share(model)
+        # grant is still required on both sides after checking the exact split.
+        session._hello = b"M"
+        session._wire.bind(b"CC-POOL-1" + session._key)
+        session._confirmed.set()
+        return session
+
+    def __init__(
+        self, link: Link, side: str, emit, *, model: Model | None = None, cut=None, _percent=None
+    ):
         self._head = side == "head"
-        if (not self._head and side != "tail") or self._head != (model is not None):
+        automatic = _percent is not None
+        if side not in ("head", "tail") or (self._head or automatic) != (model is not None):
             raise ValueError("无效的分层角色")
-        self._offer = Offer.local(model, cut) if self._head else None
+        self._percent = _percent
+        self._model = model if automatic else None
+        self._key = _model_key(model) if automatic else None
+        self._hello = b"C"
+        self._offer = Offer.local(model, cut) if self._head and not automatic else None
         self._emit = emit
         self._link = link
         self._wire = _Wire(link, self._head)
@@ -156,10 +220,11 @@ class Paired:
         self._requested = asyncio.Event()
         self._closed = asyncio.Event()
         self._resources = ExitStack()
-        self._model = self._worker = self._service = None
+        self._worker = self._service = None
         self._watchers = []
         self._question = self._reply = None
         self._allowed = self._ready = self._busy = self._stopping = False
+        self._quota_reached = False
 
     def confirm(self, suffix: str):
         value = suffix.strip().lower()
@@ -174,13 +239,15 @@ class Paired:
 
     def share(self, model: Model):
         if not self._allowed or self._shared.is_set() or self._stopping:
-            raise PermissionError("双方需要先核对指纹并确认分层")
+            raise PermissionError("双方需要先确认分层方案，每次连接只能授权一次")
+        if self._model is not None and self._model != model:
+            raise ValueError("本机模型选择已改变，请重新连接")
         self._offer.check(model)
         self._model = model
         self._shared.set()
 
     async def ask(self, prompt: str):
-        if self._stopping or not self._ready:
+        if self._stopping or self._quota_reached or not self._ready:
             raise PermissionError("尚未通过双端试算或共享已结束")
         if self._busy or self._requested.is_set():
             raise RuntimeError("伙伴正在提问，请稍后重试")
@@ -196,7 +263,7 @@ class Paired:
     def _watch(self, ended):
         async def interrupt():
             await ended()
-            if not self._stopping:
+            if not self._stopping and not self._quota_reached:
                 self._service.cancel()
 
         self._watchers.append(asyncio.create_task(interrupt()))
@@ -250,12 +317,45 @@ class Paired:
             finally:
                 self._closed.set()
 
+    async def _capacity(self, model):
+        gpu = await runtime.probe(desktop_settings.runtime_dir())
+        if not gpu or gpu.device != "Vulkan0":
+            raise ValueError("未检测到本机 Vulkan 显卡")
+        if self._percent is None:
+            return model.capacity(gpu.free_bytes)
+        return hall_local.capacity(model, gpu.free_bytes, self._percent)
+
+    async def _negotiate(self):
+        model, w = self._model, self._wire
+        local = await self._capacity(model)
+        frame = _BUDGET.pack(self._key, local)
+        await w.send(b"B", frame)
+        reply = await w.expect(b"B", _BUDGET.size)
+        remote_key, remote = _BUDGET.unpack(reply)
+        if remote_key != self._key:
+            raise ValueError("双方 GGUF 摘要或分层参数不符，请核对完整 SHA-256")
+        head, tail = (local, remote) if self._head else (remote, local)
+        total = head + tail
+        if not (1 <= head <= model.layers and 1 <= tail <= model.layers and total >= model.layers):
+            raise ValueError("双方显存预算不足，请确保各自能加载至少一层且合计覆盖整个模型")
+        w.bind(frame + reply if self._head else reply + frame)
+        # Nearest whole layer, ties go to the head. Each peer derives and
+        # verifies the same offer, so neither can dictate the other's cut.
+        cut = (model.layers * head + total // 2) // total
+        _require(0 < cut <= head and 0 < model.layers - cut <= tail)
+        offer = Offer.local(model, cut)
+        await w.send(b"O", offer.encode())
+        _require(await w.expect(b"O", _OFFER.size) == offer.encode())
+        return offer
+
     async def _serve(self):
         w = self._wire
         await self._confirmed.wait()
-        await w.send(b"C")
-        await w.expect(b"C")
-        if self._head:
+        await w.send(self._hello)
+        await w.expect(self._hello)
+        if self._percent is not None:
+            self._offer = await self._negotiate()
+        elif self._head:
             await w.send(b"O", self._offer.encode())
         else:
             self._offer = Offer.decode(await w.expect(b"O", _OFFER.size))
@@ -263,6 +363,10 @@ class Paired:
         self._allowed = True
         self._emit("offer", self._offer)
         await self._shared.wait()
+        if self._percent is not None:
+            # Don't let one side's memory probe age while the other user decides.
+            await w.send(b"A")
+            await w.expect(b"A")
         self._emit("loading", None)
         await self._load()
         await self._forward(0, 1, [0])
@@ -287,19 +391,46 @@ class Paired:
             self._busy = False
             self._emit("idle", None)
         # The caller can retain the last completed answer while we release the GPU.
+        self._quota_reached = True
         self._emit("quota", answer)
+        if self._percent is not None and answer is None:
+            # Closing QUIC immediately can discard the last result/ready frame.
+            # Give the requester time to finish reading it and close first.
+            try:
+                async with asyncio.timeout(5):
+                    await self._link.wait_closed()
+            except TimeoutError:
+                pass
 
     async def _load(self):
         model, offer, w = self._model, self._offer, self._wire
         self._resources.enter_context(runtime.read_lock(model.path))
-        verified = await asyncio.to_thread(desktop_settings.read_model, model.path)
+        if self._percent is None:
+            verified = await asyncio.to_thread(desktop_settings.read_model, model.path)
+        else:
+            cancel = threading.Event()
+            read = asyncio.create_task(
+                asyncio.to_thread(hall_local.inspect, model.path, cancel=cancel)
+            )
+            try:
+                verified = await asyncio.shield(read)
+            except asyncio.CancelledError:
+                cancel.set()
+                await asyncio.gather(read, return_exceptions=True)
+                raise
         offer.check(verified)
+        if self._percent is not None and model != verified:
+            raise ValueError("本机 GGUF 模型已改变，请重新选择")
         root = desktop_settings.runtime_dir()
         exe = await split_runtime.prepare_worker(root.parent / "split", self._resources)
-        gpu = await runtime.probe(root)
+        if self._percent is not None:
+            # The other device may still be hashing a multi-GB file. Re-probe
+            # only once both models and native workers have been verified.
+            await w.send(b"V")
+            await w.expect(b"V")
         count = offer.count(self._head)
-        if not gpu or gpu.device != "Vulkan0" or verified.capacity(gpu.free_bytes) < count:
-            raise ValueError("本机 Vulkan 显存不足或未检测到设备，请调整层数")
+        if await self._capacity(verified) < count:
+            raise ValueError("本机 Vulkan 显存预算不足，请释放显存后重试")
         # Neither side may start a worker until both users grant the exact
         # assignment and both local preflight checks have succeeded.
         grant = secrets.token_bytes(32)
@@ -311,6 +442,7 @@ class Paired:
         await worker.start()
         self._watch(worker.wait_closed)
         _require(worker.layers == offer.layers and worker.loaded_layers == count)
+        self._emit("loaded", count)
         shape = struct.pack("!III", worker.layers, worker.width, worker.vocab_size)
         await w.send(b"W", shape)
         _require(await w.expect(b"W", len(shape)) == shape)

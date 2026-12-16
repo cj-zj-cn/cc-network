@@ -83,7 +83,7 @@ def package(tmp_path, bundle, monkeypatch):
     monkeypatch.setattr(runtime, "RUNTIME_SHA256", hashlib.sha256(archive.read_bytes()).hexdigest())
     root = tmp_path / "checkout"
     root.mkdir()
-    for name in ("LICENSE", "NOTICE", "WINDOWS.md", "llama-b13304-LICENSE.txt"):
+    for name in ("LICENSE", "NOTICE", "WINDOWS.md", "UPnP-NOTICE.txt", "llama-b13304-LICENSE.txt"):
         (root / name).write_text(name)
     monkeypatch.setitem(build["main"].__globals__, "ROOT", root)
     monkeypatch.setattr(sys, "platform", "win32")
@@ -122,6 +122,7 @@ def package(tmp_path, bundle, monkeypatch):
 )
 def test_repeat_build_refuses_unrelated_files_without_removing_them(package, mode, extra):
     dist = package(mode)
+    assert (dist / "UPnP-NOTICE.txt").read_text() == "UPnP-NOTICE.txt"
     package(mode)
     path = dist / extra
     path.parent.mkdir(exist_ok=True)

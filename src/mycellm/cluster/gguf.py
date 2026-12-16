@@ -70,6 +70,7 @@ class Model:
     size_bytes: int
     layer_bytes: tuple[int, ...]  # weights and f16 KV cache per transformer block
     overhead_bytes: int
+    cpu_embedding_bytes: int = 0  # part of overhead kept off Vulkan by the Qwen2 split worker
 
     @property
     def layers(self) -> int:
@@ -123,9 +124,9 @@ class _Reader:
         else:
             raise ValueError("不支持的 GGUF 数组")
 
-    def tensors(self, count: int, layers: int, align: int, size: int) -> tuple[list[int], int]:
+    def tensors(self, count: int, layers: int, align: int, size: int) -> tuple[list[int], int, int]:
         blocks = [0] * layers
-        shared = 0
+        shared = embedding = 0
         names, spans = set(), []
         for _ in range(count):
             name = self.string(64)
@@ -149,6 +150,8 @@ class _Reader:
                 blocks[i] += length
             else:
                 shared += length
+                if name == "token_embd.weight":
+                    embedding = length
         start = (self.file.tell() + align - 1) // align * align
         end = 0
         for offset, next_end in sorted(spans):
@@ -157,10 +160,11 @@ class _Reader:
             end = next_end
         if not all(blocks) or "token_embd.weight" not in names:
             raise ValueError("GGUF 模型缺层或缺少词嵌入")
-        return blocks, shared
+        # Without a separate output the tail reuses the embedding on the GPU.
+        return blocks, shared, embedding if "output.weight" in names else 0
 
 
-def inspect_model(path: str | Path) -> Model:
+def inspect_model(path: str | Path, *, cancel=None) -> Model:
     """Read, validate and hash a local model. Run off the event loop for large files."""
     path = Path(path).resolve(strict=True)
     size = path.stat().st_size
@@ -212,9 +216,20 @@ def inspect_model(path: str | Path) -> Model:
         key = number(f"{arch}.attention.key_length", embedding // heads)
         value = number(f"{arch}.attention.value_length", embedding // heads)
         cache = 2 * context * kv * (key + value)
-        weights, shared = reader.tensors(tensors, layers, align, size)
+        weights, shared, untied_embedding = reader.tensors(tensors, layers, align, size)
         file.seek(0)
-        digest = hashlib.file_digest(file, "sha256").hexdigest()
+        if cancel is None:
+            digest = hashlib.file_digest(file, "sha256").hexdigest()
+        else:
+            hasher = hashlib.sha256()
+            while not cancel.is_set():
+                chunk = file.read(4 << 20)
+                if not chunk:
+                    break
+                hasher.update(chunk)
+            else:
+                raise InterruptedError
+            digest = hasher.hexdigest()
     return Model(
         path,
         digest,
@@ -224,4 +239,5 @@ def inspect_model(path: str | Path) -> Model:
         size,
         tuple(weight + cache for weight in weights),
         shared + (512 << 20),
+        untied_embedding if arch == "qwen2" else 0,
     )

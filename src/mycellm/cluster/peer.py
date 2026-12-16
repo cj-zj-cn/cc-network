@@ -1,7 +1,7 @@
-"""One invitation and one end-to-end QUIC connection between two CC devices.
+"""One end-to-end QUIC connection via a private invitation or public model match.
 
 Keep Host alive while using its Link. A successful pairing conveys no inference
-permission. Compare the same Link.fingerprint on both displays before sharing.
+permission. A matched model digest authenticates the handshake, not model ownership.
 """
 
 from __future__ import annotations
@@ -10,6 +10,7 @@ import asyncio
 import base64
 import hashlib
 import hmac
+import re
 import secrets
 import struct
 from dataclasses import dataclass
@@ -17,8 +18,17 @@ from time import monotonic, perf_counter, time
 
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey, X25519PublicKey
 
-from .peer_helper import Helper, assist, parse_helper
+from .peer_helper import (
+    Helper,
+    MatchOffer,
+    Seed,
+    assist,
+    mapped_address,
+    parse_helper,
+    resolve_seed,
+)
 from .peer_identity import device_key
 from .peer_wire import (
     ADDRESS,
@@ -35,7 +45,7 @@ from .peer_wire import (
     unpack_address,
 )
 
-__all__ = ["Helper", "Host", "Link", "assist", "host", "join"]
+__all__ = ["Helper", "Host", "Link", "assist", "host", "join", "match"]
 
 INVITE_TTL = 600
 CONNECT_TIMEOUT = 5
@@ -81,6 +91,7 @@ class _Endpoint(asyncio.DatagramProtocol):
 
     def __init__(self):
         self.server = self.guest = self.helper = self.candidate = None
+        self.inbound_scope = None
         self.closed = False
         self._stopping = False
         self.relay = False
@@ -104,6 +115,14 @@ class _Endpoint(asyncio.DatagramProtocol):
                 self.helper.datagram_received(data, address)
                 return
             if address != self.candidate:
+                return
+        elif self.inbound_scope:
+            # A mapped listener is bound on the LAN but advertised only on
+            # the WAN. Filter before the QUIC server can send even a Retry.
+            try:
+                if scope(address[0]) != self.inbound_scope:
+                    return
+            except ValueError:
                 return
         if data.startswith(b"\x00CC1"):
             return
@@ -129,29 +148,34 @@ class _Endpoint(asyncio.DatagramProtocol):
     def _send_direct(self, data, addr):
         self.transport.sendto(data, addr)
 
-    async def register(self, address, pin, allow_relay, token=b""):
+    async def register(self, address, pin, allow_relay, token=b"", *, offer=None):
         self.helper = client(address, ASSIST)
         async with asyncio.timeout(CONNECT_TIMEOUT):
             await self.helper.establish(self.transport, pin)
+            if offer is not None:
+                self.helper.write(b"M" + bytes([allow_relay]) + offer.encode())
+                return
             self.helper.write((b"J" if token else b"H") + bytes([allow_relay]) + token)
             return token or await self.helper.read(32)
 
-    async def meet(self, allow_relay):
-        response = await self.helper.read(1 + ADDRESS.size)
-        candidate = unpack_address(response[1:])
+    async def meet(self, allow_relay, *, matched=False):
+        mode = (await self.helper.read(1))[0]
         addr = self.helper.address
-        if (
-            response[0] > 1
-            or candidate == addr
-            or scope(candidate[0]) != scope(addr[0])
-            or (":" in candidate[0]) != (":" in addr[0])
-        ):
-            raise PermissionError("助连节点提供了无效的对端地址")
-        self.candidate = candidate
-        self.relay = bool(response[0] and allow_relay)
+        if mode in (0, 1):
+            candidate = unpack_address(await self.helper.read(ADDRESS.size))
+            if (
+                candidate in (addr, self.address)
+                or scope(candidate[0]) != scope(addr[0])
+                or (":" in candidate[0]) != (":" in addr[0])
+            ):
+                raise PermissionError("助连节点提供了无效的对端地址")
+            self.candidate = candidate
+            self.spawn(self._probe())
+        elif mode != 2 or not matched or not allow_relay:
+            raise PermissionError("无效或未授权的中继模式")
+        self.relay = bool(mode and allow_relay)
         if self.relay:
             self.helper.on_packet = lambda data: self._receive_peer(data, addr)
-        self.spawn(self._probe())
 
     async def _probe(self):
         # No IP/port supplied by a peer is used here. The sole candidate is
@@ -201,6 +225,8 @@ def _open(bind, *, preferred_port=0):
 class Link:
     """Ordered binary frames. One receiving coroutine, no retry after a disconnect."""
 
+    matched_digest: str | None = None
+
     def __init__(self, endpoint, channel, local, remote, challenge, elapsed):
         self._endpoint = endpoint
         self._channel = channel
@@ -242,17 +268,19 @@ class Link:
 
 
 class Host:
-    def __init__(self, endpoint, key):
+    def __init__(self, endpoint, key, *, secret=None, peer_pin=None):
         self._endpoint = endpoint
         self.local_address = endpoint.address
         self._pin = hashlib.sha256(key.public_key().public_bytes_raw()).digest()
-        self._secret = secrets.token_bytes(32)
+        self._secret = secret if secret is not None else secrets.token_bytes(32)
+        self._peer_pin = peer_pin
         self._ready = asyncio.Event()
         self._accepted = False
         self._link = None
         self._expired = False
-        self._deadline = monotonic() + INVITE_TTL
-        self._expiry = asyncio.get_running_loop().call_later(INVITE_TTL, self._expire)
+        ttl = INVITE_TTL if peer_pin is None else self._pair_timeout()
+        self._deadline = monotonic() + ttl
+        self._expiry = asyncio.get_running_loop().call_later(ttl, self._expire)
         endpoint.server = Server(PAIR, key, lambda c: endpoint.spawn(self._pair(c)), 8)
         endpoint.server.connection_made(endpoint)
 
@@ -261,12 +289,16 @@ class Host:
         self._endpoint.stop()
         self._ready.set()
 
+    @staticmethod
+    def _pair_timeout():
+        return PUNCH_TIMEOUT + 2 * CONNECT_TIMEOUT + HANDSHAKE_TIMEOUT
+
     async def _meet(self, allow_relay):
         try:
             await self._endpoint.meet(allow_relay)
             # A helper room accepts exactly one guest. Once matched, waiting
             # for a new guest cannot recover a failed assisted connection.
-            async with asyncio.timeout(PUNCH_TIMEOUT + 2 * CONNECT_TIMEOUT + HANDSHAKE_TIMEOUT):
+            async with asyncio.timeout(self._pair_timeout()):
                 await self._ready.wait()
         except (OSError, ValueError):
             self._endpoint.stop()
@@ -284,6 +316,9 @@ class Host:
                 response = await channel.read(128)
                 elapsed = perf_counter() - started
                 public, proof, signature = response[:32], response[32:64], response[64:]
+                remote = hashlib.sha256(public).digest()
+                if self._peer_pin is not None and remote != self._peer_pin:
+                    raise PermissionError
                 challenge = PAIR.encode() + self._pin + nonce + public
                 if not hmac.compare_digest(hmac.digest(self._secret, challenge, "sha256"), proof):
                     channel.write(b"-")
@@ -297,7 +332,7 @@ class Host:
                     self._endpoint,
                     channel,
                     self._pin,
-                    hashlib.sha256(public).digest(),
+                    remote,
                     challenge,
                     elapsed,
                 )
@@ -331,9 +366,14 @@ class Host:
         await self._endpoint.shutdown()
 
 
-async def host(bind: str, helper: str = "", *, allow_relay=True, preferred_port=0) -> Host:
+async def host(
+    bind: str, helper: str = "", *, allow_relay=True, preferred_port=0, public_ipv4: str = ""
+) -> Host:
     local = bind_address(bind, wildcard=bool(helper))
+    advertised = mapped_address(local, public_ipv4)
     if helper:
+        if advertised:
+            raise ValueError("不能同时指定公网映射和助连节点")
         address, pin = parse_helper(helper)
         if (
             (":" in address[0]) != (":" in local[0])
@@ -351,7 +391,8 @@ async def host(bind: str, helper: str = "", *, allow_relay=True, preferred_port=
             extra = (pin, token)
             endpoint.spawn(owner._meet(allow_relay))
         else:
-            address = endpoint.address
+            address = advertised or endpoint.address
+            endpoint.inbound_scope = scope(address[0])
         owner.invite = _Invite(
             owner._pin, owner._secret, int(time() + INVITE_TTL), address, *extra
         ).encode()
@@ -361,11 +402,11 @@ async def host(bind: str, helper: str = "", *, allow_relay=True, preferred_port=
         raise
 
 
-async def _dial(endpoint, code, address, timeout):
+async def _dial(endpoint, pin, address, timeout):
     channel = endpoint.guest = client(address, PAIR)
     try:
         async with asyncio.timeout(timeout):
-            await channel.establish(endpoint, code.pin)
+            await channel.establish(endpoint, pin)
             channel.write(b"?")
             nonce = await channel.read(33)
         if nonce[0] != _ROUTES.index(endpoint.route(channel)):
@@ -388,48 +429,127 @@ def _valid_invite(invite: str) -> _Invite:
     return code
 
 
-async def join(invite: str, *, allow_lan=False, allow_relay=True) -> Link:
-    code = _valid_invite(invite)
-    address = code.address
+def _outbound(address, allow_lan):
     network = scope(address[0])
     if network != "wan" and not allow_lan:
         raise PermissionError("访问本机或局域网需要明确启用本地连接")
     local = "::" if ":" in address[0] else "0.0.0.0"
     if network == "loopback":
         local = "::1" if ":" in address[0] else "127.0.0.1"
+    return local, 0
+
+
+async def _connect(endpoint, key, pin, secret, address):
+    if endpoint.candidate:
+        try:
+            channel, nonce = await _dial(endpoint, pin, endpoint.candidate, PUNCH_TIMEOUT)
+        except TimeoutError:
+            if not endpoint.relay:
+                raise TimeoutError("打洞未成功，未允许中继") from None
+            endpoint.helper.check()
+            channel, nonce = await _dial(endpoint, pin, address, CONNECT_TIMEOUT)
+    else:
+        channel, nonce = await _dial(endpoint, pin, address, CONNECT_TIMEOUT)
+    public = key.public_key().public_bytes_raw()
+    challenge = PAIR.encode() + pin + nonce + public
+    proof = hmac.digest(secret, challenge, "sha256")
+    channel.limit = 2 * MAX_FRAME + 4096
+    started = perf_counter()
+    channel.write(public + proof + key.sign(challenge + proof))
+    async with asyncio.timeout(CONNECT_TIMEOUT):
+        if await channel.read(1) != b"+":
+            raise PermissionError("配对凭据无效或已被使用")
+    return Link(
+        endpoint,
+        channel,
+        hashlib.sha256(public).digest(),
+        pin,
+        challenge,
+        perf_counter() - started,
+    )
+
+
+async def join(invite: str, *, allow_lan=False, allow_relay=True) -> Link:
+    code = _valid_invite(invite)
+    local = _outbound(code.address, allow_lan)
     key = device_key()
-    endpoint = _open((local, 0))
+    endpoint = _open(local)
     try:
         if code.helper_pin:
-            await endpoint.register(address, code.helper_pin, allow_relay, code.token)
+            await endpoint.register(code.address, code.helper_pin, allow_relay, code.token)
             async with asyncio.timeout(CONNECT_TIMEOUT):
                 await endpoint.meet(allow_relay)
-            try:
-                channel, nonce = await _dial(endpoint, code, endpoint.candidate, PUNCH_TIMEOUT)
-            except TimeoutError:
-                if not endpoint.relay:
-                    raise TimeoutError("打洞未成功，未允许中继") from None
-                endpoint.helper.check()
-                channel, nonce = await _dial(endpoint, code, address, CONNECT_TIMEOUT)
-        else:
-            channel, nonce = await _dial(endpoint, code, address, CONNECT_TIMEOUT)
-        public = key.public_key().public_bytes_raw()
-        challenge = PAIR.encode() + code.pin + nonce + public
-        proof = hmac.digest(code.secret, challenge, "sha256")
-        channel.limit = 2 * MAX_FRAME + 4096
-        started = perf_counter()
-        channel.write(public + proof + key.sign(challenge + proof))
-        async with asyncio.timeout(CONNECT_TIMEOUT):
-            if await channel.read(1) != b"+":
-                raise PermissionError("邀请凭据无效或已被使用")
-        return Link(
-            endpoint,
-            channel,
-            hashlib.sha256(public).digest(),
-            code.pin,
-            challenge,
-            perf_counter() - started,
-        )
+        return await _connect(endpoint, key, code.pin, code.secret, code.address)
     except BaseException:
         await endpoint.shutdown()
+        raise
+
+
+async def match(
+    helper: Seed | str,
+    digest: str,
+    layers: int,
+    capacity: int,
+    *,
+    allow_lan=False,
+    allow_relay=True,
+    preferred_port=0,
+) -> tuple[Link, str]:
+    """Find one contributor using a pinned discovery node and signed model offers."""
+    address, pin = resolve_seed(helper)
+    if type(allow_lan) is not bool or type(allow_relay) is not bool:
+        raise ValueError("无效的网络选项")
+    if type(preferred_port) is not int or preferred_port and not 1024 <= preferred_port <= 65535:
+        raise ValueError("无效的首选 UDP 端口")
+    local = _outbound(address, allow_lan)
+    if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-fA-F]{64}", digest):
+        raise ValueError("需要完整的模型 SHA-256 摘要")
+    tag = hashlib.sha256(b"CC-M1" + pin + bytes.fromhex(digest)).digest()
+    key = device_key()
+    exchange = X25519PrivateKey.generate()
+    offer = MatchOffer(
+        tag,
+        layers,
+        capacity,
+        hashlib.sha256(key.public_key().public_bytes_raw()).digest(),
+        exchange.public_key().public_bytes_raw(),
+    )
+    endpoint = _open(local, preferred_port=preferred_port)
+    owner = None
+    try:
+        await endpoint.register(address, pin, allow_relay, offer=offer)
+        async with asyncio.timeout(INVITE_TTL):
+            side = await endpoint.helper.read(1)
+            if side == b"L" and allow_lan and allow_relay and scope(address[0]) == "lan":
+                from .pool_node import sign_local
+
+                async with asyncio.timeout(CONNECT_TIMEOUT):
+                    challenge = await endpoint.helper.read(32)
+                    endpoint.helper.write(sign_local(pin, offer, challenge))
+                side = await endpoint.helper.read(1)
+        if side not in (b"H", b"T"):
+            raise PermissionError("助连节点返回了无效的角色")
+        async with asyncio.timeout(CONNECT_TIMEOUT):
+            other = await MatchOffer.read(endpoint.helper)
+            if not offer.compatible(other, scope(address[0])):
+                raise PermissionError("助连节点返回了不兼容的匹配")
+            # Bind both ordered offers to the existing signed proof. The helper
+            # sees public keys but cannot derive either device's pairing secret.
+            head, tail = (offer, other) if side == b"H" else (other, offer)
+            shared = exchange.exchange(X25519PublicKey.from_public_bytes(other.key))
+            secret = hmac.digest(shared, b"CC-M1" + head.encode() + tail.encode(), "sha256")
+            await endpoint.meet(allow_relay, matched=True)
+        if side == b"T":
+            link = await _connect(endpoint, key, other.pin, secret, address)
+        else:
+            owner = Host(endpoint, key, secret=secret, peer_pin=other.pin)
+            endpoint.helper.on_close = owner._ready.set
+            link = await owner.accept()
+        link.matched_digest = digest.lower()
+        return link, "head" if side == b"H" else "tail"
+    except BaseException:
+        if owner:
+            await owner.close()
+        else:
+            await endpoint.shutdown()
         raise

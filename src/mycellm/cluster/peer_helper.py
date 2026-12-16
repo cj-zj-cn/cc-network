@@ -5,9 +5,11 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import secrets
+import struct
 from dataclasses import dataclass
 from time import monotonic
 
+from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 from .peer_wire import (
@@ -23,6 +25,8 @@ from .peer_wire import (
     unpack_address,
 )
 
+Seed = tuple[tuple[str, int], bytes]
+
 
 def parse_helper(code):
     try:
@@ -33,8 +37,82 @@ def parse_helper(code):
         if len(key) != 32 or len(address) != ADDRESS.size:
             raise ValueError
         return unpack_address(address), key
-    except (AttributeError, ValueError):
+    except (AttributeError, TypeError, ValueError):
         raise ValueError("无效的 CC 助连节点地址或公钥指纹") from None
+
+
+def resolve_seed(seed: Seed | str) -> Seed:
+    if isinstance(seed, str):
+        return parse_helper(seed)
+    if isinstance(seed, tuple) and len(seed) == 2:
+        address, pin = seed
+        if (
+            isinstance(address, tuple)
+            and len(address) == 2
+            and isinstance(address[0], str)
+            and type(address[1]) is int
+            and isinstance(pin, bytes)
+            and len(pin) == 32
+        ):
+            return unpack_address(pack_address(address)), pin
+    raise ValueError("无效的公共节点地址或公钥指纹")
+
+
+def mapped_address(local, public_ipv4):
+    """Advertise an existing same-port mapping. UDP still binds the local interface."""
+    if public_ipv4 == "":
+        return None
+    ip, port = local
+    if (
+        not isinstance(public_ipv4, str)
+        or ":" in public_ipv4
+        or scope(public_ipv4) != "wan"
+        or ":" in ip
+        or scope(ip) != "lan"
+        or not port
+    ):
+        raise ValueError("已有同端口映射需要本机内网 IPv4、固定 UDP 端口和公网 IPv4")
+    return public_ipv4, port
+
+
+@dataclass(frozen=True)
+class MatchOffer:
+    """A helper-specific model tag, layer budget, device pin and one-use X25519 key."""
+
+    tag: bytes
+    layers: int
+    capacity: int
+    pin: bytes
+    key: bytes
+    _wire = struct.Struct("!32sHH32s32s")
+
+    def __post_init__(self):
+        if (
+            type(self.layers) is not int
+            or type(self.capacity) is not int
+            or not 2 <= self.layers <= 512
+            or not 1 <= self.capacity <= self.layers
+        ):
+            raise ValueError("模型层数或可贡献的层数无效")
+
+    def encode(self):
+        return self._wire.pack(self.tag, self.layers, self.capacity, self.pin, self.key)
+
+    def local_proof(self, challenge):
+        return b"CC-local/1" + challenge + self.encode()
+
+    @classmethod
+    async def read(cls, channel):
+        return cls(*cls._wire.unpack(await channel.read(cls._wire.size)))
+
+    def compatible(self, other, network):
+        return (
+            self.tag == other.tag
+            and self.layers == other.layers
+            and self.capacity + other.capacity >= self.layers
+            and self.key != other.key
+            and (self.pin != other.pin or network == "loopback")
+        )
 
 
 @dataclass
@@ -43,6 +121,7 @@ class _Room:
     relay: bool
     expiry: asyncio.TimerHandle
     deadline: float
+    offer: MatchOffer | None = None
     guest: Channel | None = None
     used: int = 0
     second: int = 0
@@ -52,12 +131,27 @@ class _Room:
 class Helper(Server):
     """Pair two existing outbound QUIC channels. No dialing, DNS or raw UDP relay."""
 
-    def __init__(self, key, max_pairs, max_bytes, max_seconds):
+    def __init__(
+        self,
+        key,
+        max_pairs,
+        max_bytes,
+        max_seconds,
+        *,
+        allow_match=False,
+        allow_relay=True,
+        advertised=None,
+        operator=False,
+    ):
         super().__init__(ASSIST, key, self._accept, 2 * max_pairs + 8)
-        self._pin = hashlib.sha256(key.public_key().public_bytes_raw()).hexdigest()
+        self._pin = hashlib.sha256(key.public_key().public_bytes_raw()).digest()
         self._max_pairs = max_pairs
         self._max_bytes = max_bytes
         self._max_seconds = max_seconds
+        self._allow_match = allow_match
+        self._allow_relay = allow_relay
+        self._advertised = advertised
+        self._operator_public = key.public_key() if operator else None
         self._rooms = {}
         self._tasks = set()
         self.bytes_forwarded = 0
@@ -65,9 +159,16 @@ class Helper(Server):
 
     def connection_made(self, transport):
         super().connection_made(transport)
-        address = transport.address
-        self.address = f"CC-H1.{pack_address(address).hex()}.{self._pin}"
+        address = self._advertised or transport.address
+        self.seed = resolve_seed((address, self._pin))
+        self.local_seed = (transport.address, self._pin) if self._advertised else self.seed
         self._scope = scope(address[0])
+
+    @property
+    def address(self):
+        """Legacy invitation clients request a string. The public pool uses seed directly."""
+        address, pin = self.seed
+        return f"CC-H1.{pack_address(address).hex()}.{pin.hex()}"
 
     @property
     def pair_count(self):
@@ -78,47 +179,108 @@ class Helper(Server):
         self._tasks.add(task)
         task.add_done_callback(self._tasks.discard)
 
+    def _local(self, channel):
+        return (
+            self._operator_public is not None
+            and self._allow_relay
+            and self._advertised is not None
+            and channel.address[0] == self._transport.address[0]
+        )
+
+    async def _verify_local(self, channel, offer):
+        challenge = secrets.token_bytes(32)
+        channel.write(b"L" + challenge)
+        self._operator_public.verify(await channel.read(64), offer.local_proof(challenge))
+
+    def _compatible(self, room, channel, offer, relay):
+        if room.guest or room.host.address == channel.address:
+            return False
+        local, waiting_local = self._local(channel), self._local(room.host)
+        if (local or waiting_local) and (local == waiting_local or not relay or not room.relay):
+            return False
+        return room.offer.compatible(offer, self._scope)
+
     async def _register(self, channel):
         try:
             async with asyncio.timeout(HANDSHAKE_TIMEOUT):
                 role, relay = await channel.read(2)
-                if relay not in (0, 1) or scope(channel.address[0]) != self._scope:
+                if relay not in (0, 1):
                     raise ValueError
-                observed = pack_address(channel.address)
-                if role == ord("H") and self.pair_count < self._max_pairs:
-                    token = secrets.token_bytes(32)
-                    loop = asyncio.get_running_loop()
-                    deadline = loop.time() + self._max_seconds
-                    expiry = loop.call_at(min(deadline, loop.time() + 600), self._drop, token)
-                    self._rooms[token] = _Room(channel, bool(relay), expiry, deadline)
-                    channel.on_close = lambda: self._drop(token)
-                    channel.write(token)
-                elif role == ord("J"):
-                    token = await channel.read(32)
-                    room = self._rooms.get(token)
-                    if room is None or room.guest or channel.address == room.host.address:
+                if scope(channel.address[0]) != self._scope and not (
+                    relay and self._local(channel)
+                ):
+                    raise ValueError
+                pack_address(channel.address)
+                if self._allow_match:
+                    if role != ord("M"):
                         raise PermissionError
-                    room.guest = channel
-                    room.relay &= bool(relay)
-                    channel.on_close = lambda: self._drop(token)
-                    if self._max_seconds > 600:
-                        room.expiry.cancel()
-                        room.expiry = asyncio.get_running_loop().call_at(
-                            room.deadline, self._drop, token
-                        )
-                    if room.relay:
-                        channel.on_packet = lambda data: self._forward(token, channel, data)
-                        room.host.on_packet = lambda data: self._forward(token, room.host, data)
-                    mode = bytes([room.relay])
-                    room.host.write(mode + observed)
-                    channel.write(mode + pack_address(room.host.address))
+                    offer = await MatchOffer.read(channel)
+                    if self._local(channel):
+                        await self._verify_local(channel, offer)
+                    token = next(
+                        (
+                            token
+                            for token, room in self._rooms.items()
+                            if self._compatible(room, channel, offer, relay)
+                        ),
+                        None,
+                    )
+                elif role == ord("J"):
+                    offer = None
+                    token = await channel.read(32)
+                elif role == ord("H"):
+                    offer = token = None
                 else:
                     raise PermissionError
+                channel.check()
                 channel.limit = 0
                 if channel._pending:
                     raise ValueError
-        except (OSError, ValueError, RuntimeError):
+                # No suspension between choosing a waiting contributor and claiming the slot.
+                if token is None:
+                    self._wait(channel, bool(relay), offer)
+                else:
+                    self._pair(token, channel, bool(relay), offer)
+        except (OSError, ValueError, RuntimeError, InvalidSignature):
             channel.close()
+
+    def _wait(self, channel, relay, offer):
+        if self.pair_count >= self._max_pairs:
+            raise PermissionError
+        token = secrets.token_bytes(32)
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + self._max_seconds
+        expiry = loop.call_at(min(deadline, loop.time() + 600), self._drop, token)
+        self._rooms[token] = _Room(channel, self._allow_relay and relay, expiry, deadline, offer)
+        channel.on_close = lambda: self._drop(token)
+        if offer is None:
+            channel.write(token)
+
+    def _pair(self, token, channel, relay, offer):
+        room = self._rooms.get(token)
+        if room is None or room.guest or channel.address == room.host.address:
+            raise PermissionError
+        room.guest = channel
+        room.relay &= relay
+        channel.on_close = lambda: self._drop(token)
+        if self._max_seconds > 600:
+            room.expiry.cancel()
+            room.expiry = asyncio.get_running_loop().call_at(room.deadline, self._drop, token)
+        if room.relay:
+            channel.on_packet = lambda data: self._forward(token, channel, data)
+            room.host.on_packet = lambda data: self._forward(token, room.host, data)
+        mode = bytes([room.relay])
+        host_info = b"H" + offer.encode() if offer else b""
+        guest_info = b"T" + room.offer.encode() if offer else b""
+        if self._local(room.host) or self._local(channel):
+            # No candidate at all: don't leak the LAN address or require NAT hairpinning.
+            if not room.relay:
+                raise PermissionError
+            room.host.write(host_info + b"\x02")
+            channel.write(guest_info + b"\x02")
+            return
+        room.host.write(host_info + mode + pack_address(channel.address))
+        channel.write(guest_info + mode + pack_address(room.host.address))
 
     def _forward(self, token, source, data):
         room = self._rooms.get(token)
@@ -157,14 +319,39 @@ class Helper(Server):
 
 
 async def assist(
-    bind: str, *, max_pairs=8, max_bytes=256 * 1024 * 1024, max_seconds=3600, preferred_port=0
+    bind: str,
+    *,
+    max_pairs=8,
+    max_bytes=256 * 1024 * 1024,
+    max_seconds=3600,
+    preferred_port=0,
+    allow_match=False,
+    allow_relay=True,
+    public_ipv4: str = "",
+    _operator_key=None,
 ) -> Helper:
-    """Open a pinned, voluntary helper with per-room traffic and lifetime budgets."""
+    """Open a budgeted helper for either invitations or opt-in model matching."""
+    if (
+        type(allow_match) is not bool
+        or type(allow_relay) is not bool
+        or _operator_key is not None
+        and not allow_match
+    ):
+        raise ValueError("无效的助连模式")
     if not all(type(n) is int and n > 0 for n in (max_pairs, max_bytes, max_seconds)):
         raise ValueError("请输入正整数限额")
     if max_pairs > 128 or max_seconds > 86400:
         raise ValueError("超出助连节点连接数或时长限制")
     address = bind_address(bind)
-    helper = Helper(Ed25519PrivateKey.generate(), max_pairs, max_bytes, max_seconds)
+    helper = Helper(
+        _operator_key if _operator_key is not None else Ed25519PrivateKey.generate(),
+        max_pairs,
+        max_bytes,
+        max_seconds,
+        allow_match=allow_match,
+        allow_relay=allow_relay,
+        advertised=mapped_address(address, public_ipv4),
+        operator=_operator_key is not None,
+    )
     UDP(address, helper, preferred_port=preferred_port)
     return helper

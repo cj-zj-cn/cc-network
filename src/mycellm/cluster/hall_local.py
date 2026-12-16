@@ -174,14 +174,16 @@ def discover(directory: Path) -> list[Path]:
     return list(dict.fromkeys([*paths, *ollama_tags()]))
 
 
-def inspect(path: Path) -> Model:
+def inspect(path: Path, *, cancel=None) -> Model:
     """Fully validate and hash a selected file on a background thread."""
     try:
         if not 24 <= _file_size(path) <= 1 << 40:
             raise ValueError("GGUF 文件大小无效")
         with runtime.read_lock(path):
             _header(path, preview=False)
-            model = desktop_settings.read_model(path)
+            model = desktop_settings.read_model(path, cancel=cancel)
+    except InterruptedError:
+        raise
     except OSError as exc:
         raise ValueError("无法读取本机模型文件，请检查路径和访问权限") from exc
     except UnicodeError as exc:
@@ -203,5 +205,5 @@ def budget(free_bytes: int, percent: int = 85) -> int:
 
 
 def capacity(model: Model, free_bytes: int, percent: int = 85) -> int:
-    """Model.capacity reserves shared weights, workspace and the maximum block with KV."""
-    return model.capacity(budget(free_bytes, percent))
+    """Exclude only the native worker's CPU input from the shared GPU reservation."""
+    return model.capacity(budget(free_bytes, percent) + model.cpu_embedding_bytes)
