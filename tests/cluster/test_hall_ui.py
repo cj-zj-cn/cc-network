@@ -2,6 +2,7 @@
 
 import gc
 import sys
+from threading import Event
 import time
 
 import pytest
@@ -106,6 +107,74 @@ def test_download_requires_click_and_inspection_before_ready(app, monkeypatch, t
     assert model in hall_ui.Preferences.load(app.profile).files
     app.navigate("global")
     assert app.catalog.first in app.rows()
+
+
+@pytest.mark.parametrize(
+    "count, expected",
+    [(0, "0 B"), (640, "640 B"), (2048, "2.00 KiB"), (3 << 19, "1.50 MiB"), (2 << 30, "2.00 GiB")],
+)
+def test_download_units_are_readable_at_all_speeds(count, expected):
+    assert hall_ui.transfer_size(count) == expected
+
+
+def test_download_shows_cumulative_size_and_live_speed_only_during_transfer(app, monkeypatch):
+    now = 100.0
+    resume, verify = Event(), Event()
+
+    def download(directory, source, progress, cancel):
+        progress("正在下载", 2 << 30, 8 << 30, 12.5 * (1 << 20))
+        assert resume.wait(5)
+        progress("正在下载", 3 << 30, 8 << 30, 800 * 1024)
+        assert verify.wait(5)
+        progress("正在校验第 2 个分片", 1, 4)
+        assert cancel.wait(5)
+        raise InterruptedError
+
+    monkeypatch.setattr(hall_ui, "monotonic", lambda: now)
+    monkeypatch.setattr(hall_ui.hall_download, "download", download)
+    monkeypatch.setattr(hall_ui.hall_download, "required_bytes", lambda root: 0)
+    app.navigate("downloads")
+    app.start_btn.invoke()
+    try:
+        wait(app, lambda: "25.0%" in app.dl_status.get() or not app.downloading)
+        assert "25.0%" in app.dl_status.get() and app.progress["value"] == 25
+        assert "2.00 GiB / 8.00 GiB" in app.dl_amount.get()
+        assert "12.50 MiB/s" in app.dl_speed.get()
+        now += 3
+        wait(app, lambda: "0 B/s" in app.dl_speed.get())
+        assert "2.00 GiB" in app.dl_amount.get()
+        resume.set()
+        wait(app, lambda: "800.00 KiB/s" in app.dl_speed.get())
+        assert "3.00 GiB / 8.00 GiB" in app.dl_amount.get()
+        verify.set()
+        wait(app, lambda: "校验" in app.dl_status.get())
+        assert not app.dl_speed.get() and not app.dl_amount.get()
+    finally:
+        resume.set()
+        verify.set()
+        app.cancel_btn.invoke()
+        wait(app, lambda: not app.downloading)
+    assert "取消" in app.dl_status.get()
+
+
+def test_retry_and_cancel_clear_old_transfer_measurements(app, monkeypatch):
+    def download(directory, source, progress, cancel):
+        progress("换源前", 1 << 20, 8 << 20, 2048)
+        progress("换源后", 0, 8 << 20, 0.0)
+        assert cancel.wait(5)
+        progress("迟到的进度", 1 << 20, 8 << 20, 2048)
+        raise InterruptedError
+
+    monkeypatch.setattr(hall_ui.hall_download, "download", download)
+    monkeypatch.setattr(hall_ui.hall_download, "required_bytes", lambda root: 0)
+    app.navigate("downloads")
+    app.begin_download()
+    wait(app, lambda: "换源后" in app.dl_status.get() or not app.downloading)
+    assert "0 B / 8.00 MiB" in app.dl_amount.get() and "0 B/s" in app.dl_speed.get()
+    app.cancel_download()
+    assert not app.dl_speed.get() and not app.dl_amount.get()
+    wait(app, lambda: not app.downloading)
+    assert "取消" in app.dl_status.get() and not app.dl_speed.get()
 
 
 def test_cancel_and_invalid_file_keep_existing_selection(app, monkeypatch, tmp_path):

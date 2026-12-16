@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 from queue import Empty, SimpleQueue
 import threading
+from time import monotonic
 import tkinter as tk
 from tkinter import filedialog, ttk
 import webbrowser
@@ -40,6 +41,17 @@ TABS = {"global": "全球模型", "local": "本机模型", "downloads": "下载�
 
 def size(n):
     return f"{n / (1 << 30):.2f} GiB"
+
+
+def transfer_size(n):
+    """Use the same binary units for progress, speed and the model banner."""
+    if n < 1024:
+        return f"{n:.0f} B"
+    if n < 1 << 20:
+        return f"{n / 1024:.2f} KiB"
+    if n < 1 << 30:
+        return f"{n / (1 << 20):.2f} MiB"
+    return size(n)
 
 
 def _scan(directory, remembered, emit, stop):
@@ -93,6 +105,9 @@ class Hall:
         self.source = tk.StringVar(root, AUTO)
         self.folder = tk.StringVar(root, str(self.directory))
         self.dl_status = tk.StringVar(root, "等待开始")
+        self.dl_amount = tk.StringVar(root)
+        self.dl_speed = tk.StringVar(root)
+        self._speed_expires = None
         self.chat_job = None
         self.pending_scan = set()
         self._header()
@@ -325,7 +340,7 @@ class Hall:
         label(banner, hall_download.MODEL_NAME, 16, INK, True).pack(anchor="w")
         label(
             banner,
-            f"{size(hall_download.MODEL_BYTES)}    ·    3 个分片    ·    SHA-256 校验并自动合并",
+            f"文件大小 {size(hall_download.MODEL_BYTES)}    ·    3 个分片    ·    SHA-256 校验并自动合并",
             13,
             TEAL,
         ).pack(anchor="w", pady=(5, 0))
@@ -359,16 +374,38 @@ class Hall:
         ).pack(side="left", fill="both", expand=True, padx=(0, 8))
         self.space = label(area, "", 13, MUTED)
         self.space.pack(anchor="w")
+        label(area, self.dl_status, 13, TEAL, width=1, wraplength=530).pack(fill="x", pady=(18, 6))
         self.progress = ttk.Progressbar(area, maximum=100)
-        self.progress.pack(fill="x", pady=(22, 7))
-        label(area, self.dl_status, 13, TEAL, width=1, wraplength=530).pack(fill="x")
+        self.progress.pack(fill="x")
+        metrics = box(area)
+        metrics.pack(fill="x", pady=(7, 0))
+        label(metrics, self.dl_amount, 14, INK, True).pack(side="left")
+        label(metrics, self.dl_speed, 14, TEAL, True).pack(side="right")
         row = box(area)
-        row.pack(fill="x", pady=(15, 10))
+        row.pack(fill="x", pady=(12, 9))
         self.start_btn = action(row, "开始下载", self.begin_download, "teal")
         self.start_btn.pack(side="left")
         self.cancel_btn = action(row, "取消下载", self.cancel_download)
         self.cancel_btn.pack(side="left", padx=10)
         label(area, "再次下载可复用同一目录下已校验的完整分片。", 13, MUTED).pack(anchor="w")
+
+    def _clear_transfer(self):
+        self._speed_expires = None
+        self.dl_amount.set("")
+        self.dl_speed.set("")
+
+    def _show_progress(self, title, n, total, rate, sampled_at):
+        value = n * 100 / max(1, total)
+        self.progress.configure(value=value)
+        self.dl_status.set(f"{title}    {value:.1f}%")
+        if rate is None:
+            # Verification and merging report local work, not network bytes.
+            if self.dl_amount.get():
+                self._clear_transfer()
+            return
+        self.dl_amount.set(f"已下载  {transfer_size(n)} / {transfer_size(total)}")
+        self.dl_speed.set(f"下载速度  {transfer_size(rate)}/s")
+        self._speed_expires = sampled_at + 2 if rate else None
 
     def _download_state(self):
         busy = self.downloading
@@ -432,12 +469,13 @@ class Hall:
         cancel.clear()
         self.downloading = True
         self.dl_status.set("准备下载…")
+        self._clear_transfer()
         self.progress.configure(value=0)
         self._download_state()
 
         def worker(emit):
-            def progress(title, n, total):
-                emit("progress", (title, n, total))
+            def progress(title, n, total, rate=None):
+                emit("progress", (title, n, total, rate, monotonic()))
 
             path = hall_download.download(directory, source, progress, cancel)
             progress("正在加载模型", 1, 1)
@@ -453,6 +491,7 @@ class Hall:
     def cancel_download(self):
         if self.downloading:
             self.cancel.set()
+            self._clear_transfer()
             self.dl_status.set("正在取消，请稍候…")
             self._download_state()
 
@@ -820,10 +859,7 @@ class Hall:
                 continue
             if kind == "progress":
                 if not self.cancel.is_set():
-                    title, n, total = data
-                    value = n * 100 / max(1, total)
-                    self.progress.configure(value=value)
-                    self.dl_status.set(f"{title}    {value:.1f}%")
+                    self._show_progress(*data)
             elif kind == "scan_status":
                 self.scan_message.set(data)
             elif kind == "found":
@@ -839,6 +875,10 @@ class Hall:
         if self.stopping.is_set() and not self._cleanup_pending():
             self.root.destroy()
             return
+        # A stalled stream generates no events. Never leave an old rate on screen.
+        if self._speed_expires is not None and monotonic() >= self._speed_expires:
+            self.dl_speed.set("下载速度  0 B/s")
+            self._speed_expires = None
         self.timer = self.root.after(60, self._drain)
 
     def _finish(self, key, ok, result):
@@ -880,6 +920,7 @@ class Hall:
                 self._download_state()
         elif key == "download":
             self.downloading = False
+            self._clear_transfer()
             if ok:
                 self.pending_scan.discard(result.path)
                 self.catalog.accept(result)
