@@ -77,13 +77,15 @@ def mapped_address(local, public_ipv4, *, _operator=False):
     if public_ipv4 == "":
         return None
     ip, port = local
-    shared = _operator and port == 47681 and is_shared_ipv4(ip)
+    operator_bind = _operator and port == 47681 and (
+        ip == "0.0.0.0" or is_shared_ipv4(ip)
+    )
     if (
         not isinstance(public_ipv4, str)
         or ":" in public_ipv4
         or scope(public_ipv4) != "wan"
         or ":" in ip
-        or (not shared and scope(ip) != "lan")
+        or (not operator_bind and scope(ip) != "lan")
         or not port
     ):
         raise ValueError("已有同端口映射需要本机内网 IPv4、固定 UDP 端口和公网 IPv4")
@@ -376,7 +378,8 @@ async def assist(
     if max_pairs > 128 or max_seconds > 86400:
         raise ValueError("超出助连节点连接数或时长限制")
     operator = _operator_key is not None
-    address = bind_address(bind, _mapped_operator=operator and bool(public_ipv4))
+    mapped_operator = operator and bool(public_ipv4)
+    address = bind_address(bind, wildcard=mapped_operator, _mapped_operator=mapped_operator)
     if operator and not address[1]:
         address = (address[0], 47681)
     helper = Helper(

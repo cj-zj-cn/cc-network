@@ -1,0 +1,15 @@
+**
+!LICENSE
+!NOTICE
+!src/
+src/*
+!src/mycellm/
+src/mycellm/*
+!src/mycellm/__init__.py
+!src/mycellm/cluster/
+src/mycellm/cluster/*
+!src/mycellm/cluster/peer_helper.py
+!src/mycellm/cluster/peer_identity.py
+!src/mycellm/cluster/peer_wire.py
+!src/mycellm/cluster/pool_exchange.py
+!src/mycellm/cluster/pool_node.py

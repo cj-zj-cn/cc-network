@@ -152,6 +152,59 @@ async def test_export_public_metadata_only_and_refresh_mapped_address(
         pool_node.export(transient, tmp_path / "transient.json")
 
 
+@pytest.mark.parametrize("bind_ip", ["192.168.1.8", "0.0.0.0"])
+async def test_cli_writes_windows_manifest_and_releases_listener_on_shutdown(
+    sessions, tmp_path, monkeypatch, bind_ip
+):
+    port = unused_port()
+
+    def loopback(bind, protocol, **options):
+        assert bind == (bind_ip, 47681)
+        return peer_wire.UDP(("127.0.0.1", port), protocol, **options)
+
+    monkeypatch.setattr(peer_helper, "UDP", loopback)
+    output = tmp_path / "cc-nodes.json"
+    task = asyncio.create_task(
+        pool_node._run_cli(bind_ip, "1.1.1.1", output, allow_relay=True)
+    )
+    try:
+        async with asyncio.timeout(5):
+            while not output.exists() and not task.done():
+                await asyncio.sleep(0)
+        if task.done():
+            await task
+        (address, pin), = pool_discovery.seeds(output)
+        assert address == ("1.1.1.1", 47681)
+        assert len(pin) == 32
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+        sock.bind(("127.0.0.1", port))
+
+
+def test_cli_defaults_to_ipv4_wildcard_and_uses_explicit_public_override(monkeypatch, tmp_path):
+    detected = []
+
+    def detect():
+        detected.append(True)
+        return "1.1.1.1"
+
+    calls = []
+
+    async def run(bind, public_ipv4, output, *, allow_relay):
+        calls.append((bind, public_ipv4, output, allow_relay))
+
+    monkeypatch.setattr(pool_node, "_detect_public_ipv4", detect)
+    monkeypatch.setattr(pool_node, "_run_cli", run)
+    output = tmp_path / "cc-nodes.json"
+    assert pool_node.main(["--output", str(output)]) == 0
+    assert pool_node.main(["--output", str(output), "--public-ipv4", "8.8.8.8"]) == 0
+    assert detected == [True]
+    assert calls == [("0.0.0.0", ip, output, True) for ip in ("1.1.1.1", "8.8.8.8")]
+
+
 @pytest.fixture(params=["192.168.1.8", "100.90.1.8"])
 def lan_ip(request):
     return request.param

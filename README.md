@@ -31,7 +31,30 @@
 
 **愿意提供首批入口的志愿者** 可单独启动发现节点，手动复制公网 IP、UDP 端口和公钥摘要交给维护者审核。客户端不会自动提交地址到 GitHub。普通用户无需复制条目、交换邀请码或重新打包。[节点发现与 UPnP 排查](WINDOWS.md#双机共享推理)
 
+两台 Windows 电脑都在运营商 NAT 后面时，可以用一台公网 Linux 服务器做发现与加密中继。
+
 会话通过加密通道交换推理数据，客户端不传 GGUF，也不把推理引擎 RPC 放到公网。参与计算的设备可能接触问题、回答或中间数据。请仅在可信测试环境使用，不要输入敏感信息。**同机测试不能证明跨公网 14B 已经跑通。**
+
+## 用 Docker 一键运行 Linux 发现与中继节点
+
+在公网 **Linux x86-64** 服务器上安装 Docker，并在主机防火墙和云安全组放行入站 **UDP 47681**。这条命令会自动拉取镜像、创建数据卷并启动节点，无需 GPU 或模型文件。 [Docker Hub 镜像](https://hub.docker.com/r/keol/cc-node)
+
+```bash
+docker run -d --pull always --name cc-node --restart unless-stopped -p 47681:47681/udp \
+  --mount source=cc-node-data,target=/data \
+  keol/cc-node:latest
+```
+
+容器监听 `0.0.0.0:47681`，启动时通过 HTTPS 查询出口 IPv4，再把它写入节点清单。如果入口地址与出口不同，或服务器无法访问查询服务，在镜像名后加 `--public-ipv4 SERVER_PUBLIC_IPV4`。出口查询只提供地址，入站还需要有实际可达的公网 IP 和 UDP 转发。重建容器时沿用 `cc-node-data` 卷即可保留节点身份。 [公网 IP 查询服务](https://www.ipify.org/)
+
+```bash
+docker logs cc-node
+docker cp cc-node:/data/cc-nodes.json ./cc-nodes.json
+```
+
+将生成的 `cc-nodes.json` 放到两台 Windows 的 `CC-Network.exe` 同目录。两端保留 **允许中继**，选择同一份模型后点 **开始共享**。先看到 **已验证节点**，再等待匹配和联合试算。 [Linux 部署与原生启动](docs/linux-cc-node.md)
+
+从源码构建镜像，可在仓库根目录运行 `docker build -f docker/cc-node.Dockerfile -t cc-node:local .`，再用 `cc-node:local` 替换启动命令里的 Docker Hub 镜像名，并去掉 `--pull always`。
 
 ## 准备 14B 模型
 
