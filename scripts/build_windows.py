@@ -12,6 +12,7 @@ import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
 DOCUMENTS = ("LICENSE", "NOTICE", "WINDOWS.md", "UPnP-NOTICE.txt")
+SEED_SOURCE = ROOT / "discovery" / "seeds-v1.json"
 
 
 def check_output(folder: Path, files, directories=()):
@@ -34,6 +35,24 @@ def check_output(folder: Path, files, directories=()):
     check(folder, info, True)
     for path in folder.iterdir():
         check(path, path.lstat(), path.name in directories)
+
+
+def bundle_seeds(dist: Path):
+    """Ship only published, pinned discovery candidates. Runtime probes verify liveness."""
+    from mycellm.cluster.pool_discovery import MANIFEST_LIMIT, parse_manifest
+
+    with SEED_SOURCE.open("rb") as source:
+        data = source.read(MANIFEST_LIMIT + 1)
+    if not parse_manifest(data):
+        raise ValueError("The public discovery manifest must include a seed.")
+    target = dist / "cc-nodes.json"
+    try:
+        with target.open("xb") as output:
+            output.write(data)
+    except FileExistsError:
+        with target.open("rb") as existing:
+            if existing.read(len(data) + 1) != data:
+                raise ValueError(f"Different {target}. Use a clean distribution directory.") from None
 
 
 def bundle_runtime(archive: Path, dist: Path):
@@ -85,17 +104,20 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--runtime-zip", type=Path, help="Official b13304 win-vulkan-x64 ZIP")
     parser.add_argument("--split-worker", type=Path, help="Trusted local build of cc-split.exe")
+    parser.add_argument("--dist-dir", type=Path, default=ROOT / "dist")
     args = parser.parse_args()
     if args.split_worker and not args.runtime_zip:
         parser.error("--split-worker requires --runtime-zip")
-    dist = ROOT / "dist"
+    dist = args.dist_dir.resolve()
     directories = {"runtime"} if args.runtime_zip else set()
     if args.split_worker:
         directories.add("split")
-    check_output(dist, {"CC-Network.exe", *DOCUMENTS}, directories)
+    check_output(dist, {"CC-Network.exe", "cc-nodes.json", *DOCUMENTS}, directories)
+    dist.mkdir(exist_ok=True)
+    sys.path.insert(0, str(ROOT / "src"))
+    bundle_seeds(dist)
     extras = []
     if args.runtime_zip:
-        sys.path.insert(0, str(ROOT / "src"))
         bundle_runtime(args.runtime_zip, dist)
         if args.split_worker:
             manifest = bundle_split(args.split_worker, dist)
@@ -105,7 +127,8 @@ def main():
         subprocess.run([
             sys.executable, "-m", "PyInstaller", "--noconfirm", "--onefile",
             "--windowed", "--noupx", "--name", "CC-Network", "--paths", "src",
-            "--specpath", "build", "--workpath", work, "--add-data", f"{ROOT / 'LICENSE'}:.",
+            "--specpath", "build", "--distpath", str(dist), "--workpath", work,
+            "--add-data", f"{ROOT / 'LICENSE'}:.",
             "--add-data", f"{ROOT / 'NOTICE'}:.", "--exclude-module", "numpy",
             "--exclude-module", "pytest", "--exclude-module", "PIL",
             *extras, "src/mycellm/cc_windows.py",
