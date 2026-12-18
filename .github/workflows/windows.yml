@@ -2,7 +2,7 @@ name: Windows desktop
 on:
   workflow_dispatch:
   push:
-    branches: [codex/windows-cc-v01]
+    branches: [codex/windows-cc-v01, release/windows-p2p-auto-20261218]
   pull_request:
     branches: [main]
 
@@ -14,13 +14,18 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 35
     steps:
+      - name: Keep patch and engine sources on LF
+        shell: pwsh
+        run: git config --global core.autocrlf false
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
       - run: python -m pip install -e ".[dev,training]" pillow "pyinstaller>=6,<7"
       - run: python -m ruff check src tests
-      - run: python -m pytest -q -rs
+      - run: python -m pytest -q -rs --tb=short
         env:
           PYTHONUTF8: '1'
           NO_PROXY: 'localhost,127.0.0.1,::1'
@@ -34,6 +39,9 @@ jobs:
       - name: Build with pinned llama.cpp Vulkan runtime
         shell: pwsh
         run: |
+          $patch = Join-Path $PWD 'scripts/patches/cc-split-middle.patch'
+          git -C cc-engine apply -- $patch
+          if ($LASTEXITCODE) { throw 'Could not apply the middle-layer worker patch' }
           $archive = Join-Path $env:RUNNER_TEMP 'runtime.zip'
           $url = python -c "from mycellm.cluster.runtime import RUNTIME_URL; print(RUNTIME_URL)"
           Invoke-WebRequest -Uri $url -OutFile $archive
@@ -53,11 +61,59 @@ jobs:
           $test = Start-Process -FilePath dist\CC-Network.exe -WindowStyle Hidden -ArgumentList '--check','smoke.json' -PassThru -Wait
           if ($test.ExitCode -ne 0) { throw 'Desktop check failed' }
           $data = Get-Content -Raw smoke.json | ConvertFrom-Json
-          if ($data.window -ne 'ok' -or $data.lobby -ne 'ok' -or $data.paired -ne 'ok' -or ($data.ledger -join ',') -ne '6000000000,4000000000,2000000000') { throw 'Unexpected result' }
+          if ($data.hall -ne 'ok' -or $data.window -ne 'ok' -or $data.lobby -ne 'ok' -or $data.paired -ne 'ok' -or ($data.ledger -join ',') -ne '6000000000,4000000000,2000000000') { throw 'Unexpected result' }
           python -c "from pathlib import Path; from mycellm.cluster.runtime import verify_runtime; verify_runtime(Path('dist/runtime'))"
           if ($LASTEXITCODE) { throw 'Unexpected private runtime' }
           python -c "from pathlib import Path; from mycellm.cluster.split_runtime import digest; p=Path('dist/split'); assert digest(p) == (p/'cc-split.sha256').read_text(encoding='ascii')"
+          if ($LASTEXITCODE) { throw 'Unexpected worker manifest' }
+          python -c "from pathlib import Path; from mycellm.cluster.pool_discovery import parse_manifest; p=Path('dist/cc-nodes.json').read_bytes(); assert p == Path('discovery/seeds-v1.json').read_bytes() and parse_manifest(p)"
+          if ($LASTEXITCODE) { throw 'Unexpected discovery manifest' }
+      - name: Package and verify portable client
+        shell: pwsh
+        run: |
+          $zip = 'CC-Network-Windows-x64.zip'
+          [IO.Compression.ZipFile]::CreateFromDirectory((Resolve-Path dist).Path, (Join-Path $PWD $zip))
+          python -c "import zipfile; z=zipfile.ZipFile('$zip'); assert z.testzip() is None and {'CC-Network.exe','cc-nodes.json','split/cc-split.exe','runtime/ggml-vulkan.dll','WINDOWS.md','LICENSE','NOTICE','UPnP-NOTICE.txt'} <= set(z.namelist())"
+          if ($LASTEXITCODE) { throw 'Incomplete Windows ZIP' }
+          $hash = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  $zip" | Set-Content -LiteralPath "$zip.sha256" -Encoding ascii
+          Write-Output "Windows ZIP SHA256 $hash"
       - uses: actions/upload-artifact@v4
         with:
           name: CC-Network-Windows-x64
-          path: dist/
+          if-no-files-found: error
+          compression-level: 0
+          path: |
+            CC-Network-Windows-x64.zip
+            CC-Network-Windows-x64.zip.sha256
+            WINDOWS-RELEASE.md
+
+  publish:
+    needs: windows
+    if: github.event_name == 'push' && github.repository == 'cj-zj-cn/cc-network' && github.ref == 'refs/heads/release/windows-p2p-auto-20261218'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    concurrency: windows-p2p-auto-release
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: CC-Network-Windows-x64
+      - name: Publish the tested Windows archive and its SHA-256
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: v0.1.1-windows.1
+        shell: bash
+        run: |
+          set -euo pipefail
+          zip=CC-Network-Windows-x64.zip
+          sha256sum --check "$zip.sha256"
+          gh release create "$TAG" "$zip" "$zip.sha256" --target "$GITHUB_SHA" \
+            --title "CC Network Windows x64 · P2P 自动汇合测试版 ($TAG)" \
+            --notes-file WINDOWS-RELEASE.md --prerelease
+          gh release download "$TAG" --dir verification --pattern "$zip*"
+          cmp "$zip.sha256" "verification/$zip.sha256"
+          (cd verification && sha256sum --check "$zip.sha256")
+          gh release view "$TAG" --json url,tagName,targetCommitish,isDraft,isPrerelease,assets
