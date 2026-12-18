@@ -12,7 +12,7 @@ import time
 
 import httpx
 
-from mycellm.accounting.cc_ledger import CCLedger, SUPPLY, UNIT, Quote
+from mycellm.accounting.cc_ledger import CCLedger, SUPPLY, UNIT, PoolQuote, Quote
 from mycellm.inference.base import InferenceRequest
 from mycellm.inference.local_models import is_cloud_model
 from mycellm.inference.openai_compat import OpenAICompatibleBackend
@@ -80,6 +80,42 @@ def check_ledger() -> tuple[int, int, int]:
                 or (bill.held, bill.paid, bill.refund) != (6_000_000_000, 4_000_000_000, 2_000_000_000)):
             raise RuntimeError("账本自检未通过。")
         return bill.held, bill.paid, bill.refund
+
+
+def check_pool_ledger() -> dict:
+    """Run the local test-CC lifecycle in a disposable ledger."""
+    with tempfile.TemporaryDirectory(prefix="cc-pool-check-") as folder:
+        path = Path(folder) / "pool.sqlite"
+        ledger = CCLedger(path)
+        ledger.initialize({"buyer": UNIT, "reserve": SUPPLY - UNIT})
+        quote = PoolQuote("buyer", "demo-pool", 6, 1000, 500, 2, 8, 120)
+        hold = ledger.reserve("order", quote, now=10)
+        layers = {"first": 1, "middle": 2, "last": 3}
+        ledger.begin_attempt("order", "first-route", quote.model_digest, layers, now=11)
+        ledger = CCLedger(path)
+        ledger.begin_attempt("order", "new-route", quote.model_digest, layers, previous="first-route", now=12)
+        try:
+            ledger.settle_pool("order", "first-route", 1000, 125, now=13)
+        except ValueError:
+            pass
+        else:
+            raise RuntimeError("旧路径的回执未被拒绝。")
+        bill = ledger.settle_pool("order", "new-route", 1000, 125, now=13)
+        duplicate = CCLedger(path).settle_pool("order", "new-route", 1000, 125, now=14)
+        ledger.reserve("failed", quote, now=15)
+        ledger.begin_attempt("failed", "failed-route", quote.model_digest, layers, now=16)
+        failed = ledger.refund_pool("failed", "failed-route")
+        payouts = ledger.payouts("order")
+        expected = {"first": 500_000_000, "middle": 1_000_000_000, "last": 1_500_000_000}
+        if (hold.held != 6_000_000_000 or bill != duplicate or payouts != expected
+                or failed.refund != hold.held or failed.state != "refunded"
+                or ledger.balance("buyer") != UNIT - bill.paid or ledger.total() != SUPPLY
+                or any(ledger.balance(device) != amount for device, amount in expected.items())):
+            raise RuntimeError("公共算力池测试账本自检未通过。")
+        return {
+            "held": bill.held, "paid": bill.paid, "refund": bill.refund,
+            "payouts": payouts, "failed_refund": failed.refund,
+        }
 
 
 class Window:
@@ -154,11 +190,14 @@ class Window:
         from tkinter import messagebox
         try:
             check_ledger()
+            check_pool_ledger()
         except Exception as exc:
             messagebox.showerror("自检未通过", str(exc))
             return
-        messagebox.showinfo("账本自检通过", "模拟预留 0.006 CC，支付 0.004 CC，退回 0.002 CC。\n"
-                             "重新打开账本后重复提交，余额没有变化。\n\n测试数据已清除。")
+        messagebox.showinfo("测试 CC 账本自检通过",
+                            "公共池预留 0.006 测试 CC，向三个节点分账 0.003，退回 0.003。\n"
+                            "失败订单全额退款，旧路径回执被拒绝，新路径重复提交不重复分账。\n\n"
+                            "临时账本已清除。")
 
     def launch(self, kind, job):
         self.busy = True
@@ -246,7 +285,10 @@ def main():
         root.update_idletasks()
         paired.close()
         hall.close()
-        result = {"ledger": check_ledger(), "window": "ok", "lobby": "ok", "paired": "ok", "hall": "ok"}
+        result = {
+            "ledger": check_ledger(), "pool_ledger": check_pool_ledger(),
+            "window": "ok", "lobby": "ok", "paired": "ok", "hall": "ok",
+        }
         if args.model:
             parts = []
             result["usage"] = asyncio.run(ask(args.model, "Return only the number 17 + 25.", parts.append))
