@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import math
 import tkinter as tk
-from tkinter import font
+from tkinter import font, ttk
 
 FONT = "Microsoft YaHei UI"
 LATIN = "Segoe UI"
@@ -162,6 +162,10 @@ class ModelList(tk.Frame):
         self.view = c = canvas(self, width=1, height=1, takefocus=1)
         c.pack(fill="both", expand=True)
         self.rows = []
+        self.pool_status = {}
+        self.pool_reason = "查询中…"
+        self.sharing_digest = ""
+        self.sharing_reason = ""
         self.active = None
         self.offset = 0
         self.hover = None
@@ -215,6 +219,13 @@ class ModelList(tk.Frame):
     def _count(self):
         return max(1, self.view.winfo_height() // self.HEIGHT)
 
+    def unavailable(self, entry):
+        if not entry.digest:
+            return "需校验文件"
+        if entry.digest == self.sharing_digest:
+            return self.sharing_reason or "正在加入…"
+        return self.pool_reason or "等待查询"
+
     def update_rows(self, rows, active, empty_text):
         if rows != self.rows:
             self.offset = 0
@@ -253,7 +264,7 @@ class ModelList(tk.Frame):
             font=(FONT, -13, "bold"),
             fill=MUTED,
         )
-        for x, text in [(network_x, "在线节点"), (right, "本机状态")]:
+        for x, text in [(network_x, "共享算力"), (right, "本机状态")]:
             h.create_text(x, 18, text=text, font=(FONT, -13, "bold"), fill=MUTED)
         c.delete("all")
         if not self.rows:
@@ -292,7 +303,17 @@ class ModelList(tk.Frame):
                 font=(FONT, -12),
                 fill=MUTED,
             )
-            c.create_text(network_x, top + 37, text="—", font=(FONT, -14), fill=MUTED)
+            status = self.pool_status.get(entry.digest)
+            if status is None:
+                c.create_text(network_x, top + 37, text=self.unavailable(entry),
+                              font=(FONT, -12), fill=MUTED)
+            else:
+                online, idle, covered, layer_total = status
+                layer_total = layer_total or (entry.model.layers if entry.model else 48 if entry.automatic else 0)
+                coverage = f"{covered}/{layer_total} 层" if layer_total else "暂无层数"
+                c.create_text(network_x, top + 26, text=f"{online} 节点 · {idle} 路径",
+                              font=(FONT, -12), fill=TEAL)
+                c.create_text(network_x, top + 48, text=coverage, font=(FONT, -12), fill=MUTED)
             text, color = (
                 ("已校验", TEAL)
                 if entry.model
@@ -302,3 +323,70 @@ class ModelList(tk.Frame):
             )
             c.create_oval(right - 33, top + 34, right - 27, top + 40, fill=color, outline="")
             c.create_text(right + 6, top + 37, text=text, fill=color, font=(FONT, -13, "bold"))
+
+
+class NodeList(tk.Frame):
+    """A live view of the enrolled model, independent of the row being browsed."""
+
+    def __init__(self, parent):
+        super().__init__(parent, bg=WHITE, highlightthickness=1, highlightbackground=LINE)
+        top = box(self, WHITE, padx=12, pady=7)
+        top.pack(fill="x")
+        label(top, "在线节点", 15, INK, True).pack(side="left")
+        self.note = label(top, "", 12, TEAL)
+        self.note.pack(side="right")
+        self.model = label(top, "", 13, MUTED, width=1)
+        self.model.pack(side="left", fill="x", expand=True, padx=10)
+        area = box(self)
+        area.pack(fill="both", expand=True)
+        area.columnconfigure(0, weight=1)
+        area.rowconfigure(0, weight=1)
+        style = ttk.Style(self)
+        style.configure("CC.Treeview", font=(FONT, -12), foreground=INK,
+                        rowheight=27, background=WHITE, fieldbackground=WHITE, borderwidth=0)
+        style.configure("CC.Treeview.Heading", font=(FONT, -12, "bold"), foreground=INK)
+        style.map("CC.Treeview", background=[("selected", TEAL)], foreground=[("selected", WHITE)])
+        columns = ("节点", "IP 地址", "UDP 端口", "GPU 型号", "显存预算", "可承担层数")
+        self.table = table = ttk.Treeview(
+            area, columns=columns, show="headings", style="CC.Treeview", height=3,
+            selectmode="browse",
+        )
+        table.grid(row=0, column=0, sticky="nsew")
+        self.face = font.Font(self, font=(FONT, -12))
+        for key, width in zip(columns, (62, 114, 68, 142, 82, 80)):
+            table.heading(key, text=key, anchor="w")
+            table.column(key, width=width, minwidth=width, stretch=key == "GPU 型号", anchor="w")
+        table.tag_configure("self", foreground=TEAL, background=PALE)
+        scroll = ttk.Scrollbar(area, orient="vertical", command=table.yview)
+        scroll.grid(row=0, column=1, sticky="ns")
+        horizontal = ttk.Scrollbar(area, orient="horizontal", command=table.xview)
+
+        def xscroll(first, last):
+            horizontal.set(first, last)
+            if float(first) > 0 or float(last) < 1:
+                horizontal.grid(row=1, column=0, sticky="ew")
+            else:
+                horizontal.grid_remove()
+
+        table.configure(yscrollcommand=scroll.set, xscrollcommand=xscroll)
+        self._rows = ()
+
+    def render(self, title, note, rows):
+        self.model.configure(text=title)
+        self.note.configure(text=note)
+        if self._rows == rows:
+            return
+        self._rows = rows
+        table = self.table
+        old = table.get_children()
+        for idx, row in enumerate(rows):
+            tags = ("self",) if row[0] == "本机" else ()
+            if idx < len(old):
+                table.item(old[idx], values=row, tags=tags)
+            else:
+                table.insert("", "end", values=row, tags=tags)
+        if len(old) > len(rows):
+            table.delete(*old[len(rows):])
+        for key, index, minimum in (("IP 地址", 1, 114), ("GPU 型号", 3, 142)):
+            width = max((self.face.measure(text) for text in {row[index] for row in rows}), default=0)
+            table.column(key, width=max(minimum, width + 14), minwidth=max(minimum, width + 14))

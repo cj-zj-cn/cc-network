@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 from contextlib import AsyncExitStack, asynccontextmanager
 import json
+import os
 from time import monotonic
 import tkinter as tk
 
@@ -16,11 +17,11 @@ from . import (
     pool_exchange,
     pool_node,
     pool_upnp,
+    public_pool,
     runtime,
 )
 from .hall_widgets import FONT, INK, MINT, MUTED, PALE, PAPER, TEAL, action, box, label
-from .paired import Paired
-from .paired_ui import _Activity, _ROUTES
+from .paired_ui import _Activity
 from .peer_addresses import local_addresses, pick_address
 
 
@@ -57,14 +58,14 @@ async def _discover(job, helper):
             task.result()
 
 
-async def _contribute(job, model, percent, relay, seed, auto, discovery):
+async def _contribute(job, model, percent, relay, seed, auto, discovery, use_peers):
     try:
-        await _share(job, model, percent, relay, seed, auto, discovery)
+        await _share(job, model, percent, relay, seed, auto, discovery, use_peers)
     except pool_upnp.MappingError as exc:
         raise ValueError(str(exc)) from None
 
 
-async def _share(job, model, percent, relay, seed, auto, discovery):
+async def _share(job, model, percent, relay, seed, auto, discovery, use_peers):
     gpu = await runtime.probe(desktop_settings.runtime_dir())
     capacity = hall_local.capacity(model, gpu.free_bytes, percent) if gpu else 0
     if not capacity or gpu.device != "Vulkan0":
@@ -93,24 +94,12 @@ async def _share(job, model, percent, relay, seed, auto, discovery):
         # Matching only reads snapshots and uses the immutable local seed.
         if discovery is None:
             discovery = await resources.enter_async_context(_discover(job, helper))
-        job.emit("capacity", capacity)
-        activity = _match(job, model, percent, relay, discovery, seed, capacity)
+        gpu_info = gpu.name, hall_local.budget(gpu.free_bytes, percent)
+        job.emit("capacity", (capacity, gpu_info))
+        activity = public_pool.contribute(
+            job, model, percent, relay, discovery, seed, capacity, gpu_info, use_peers
+        )
         await _supervise(lease, activity, job, resources)
-
-
-async def _match(job, model, percent, relay, discovery, seed, capacity):
-    link, side = await pool_discovery.find_live(
-        discovery, seed, model.digest, model.layers, capacity, relay
-    )
-    try:
-        job.session = Paired.pool(link, side, job.emit, model, percent)
-        route = f"{_ROUTES[link.route]}   ·   握手往返 {link.rtt_ms:.0f} ms"
-        job.emit("linked", (side, route))
-        await job.session.run()
-    except TimeoutError:
-        raise ValueError("推理任务或共享会话已超时，请重新加入。") from None
-    finally:
-        await link.close()
 
 
 async def _volunteer(job, start, upnp, relay):
@@ -217,7 +206,7 @@ def _service_mode(helper, mapped):
     return "已绑定公网网卡"
 
 
-def _check(parent, text, variable):
+def _check(parent, text, variable, side="top"):
     control = tk.Checkbutton(
         parent,
         text=text,
@@ -228,7 +217,7 @@ def _check(parent, text, variable):
         font=(FONT, -13),
         bd=0,
     )
-    control.pack(anchor="w", pady=3)
+    control.pack(side=side, anchor="w", pady=3)
     return control
 
 
@@ -236,25 +225,40 @@ class SharePanel:
     def __init__(self, hall):
         self.hall = hall
         self.job = self.model = self.last_answer = None
+        self.item = self.hardware = None
         self.node = self.helper = self.seed = None
         self.discovery = self.last_discovery = None
         self.waiting = self.busy = self.ready = False
+        self.test_chain_config = os.environ.get("CC_TEST_CHAIN_CONFIG")
+        self.test_pending = False
         self.loaded = 0
         self.page = area = box(hall.content, padx=20, pady=15)
         self.title = tk.StringVar(area)
         self.progress = tk.StringVar(area)
         self.detail = tk.StringVar(area)
         self.relay = tk.BooleanVar(area, True)
+        self.legacy = tk.BooleanVar(area, False)
+        self.mode_note = tk.StringVar(area)
+        self._clear_registration()
         self.upnp = hall.public_node
         self.node_message = tk.StringVar(area)
         self.volunteer_status = tk.StringVar(
             area, "未单独启动    ·    点击「开始共享」可自动提供发现服务"
         )
-        label(area, self.title, 20, INK, True, width=1).pack(fill="x", pady=(0, 10))
+        heading = box(area)
+        heading.pack(fill="x", pady=(0, 10))
+        self.back_btn = action(
+            heading, "‹  返回大厅", lambda: hall.navigate("global"), "light", padx=10, pady=4
+        )
+        self.back_btn.pack(side="right")
+        label(heading, self.title, 20, INK, True, width=1).pack(side="left", expand=True, fill="x")
         banner = box(area, PALE, padx=13, pady=10)
         banner.pack(fill="x")
         label(banner, self.progress, 15, TEAL, True, wraplength=510).pack(fill="x")
         label(banner, self.detail, 13, INK, wraplength=510).pack(fill="x", pady=(4, 0))
+        self.test_status = tk.StringVar(area, "本机测试 CC")
+        if self.test_chain_config:
+            label(banner, self.test_status, 12, INK, wraplength=510).pack(fill="x", pady=(4, 0))
         self.body = box(area)
         self.body.pack(fill="both", expand=True, pady=(12, 0))
         self._settings()
@@ -267,17 +271,24 @@ class SharePanel:
         label(area, "加入同一模型的公共算力池", 16, INK, True).pack(anchor="w")
         label(
             area,
-            "大家使用同一个客户端。开始共享后自动寻找 CC 节点，按模型摘要和显存匹配伙伴，优先直连。",
+            "本机测试 CC 使用旧版目录匹配。"
+            if self.test_chain_config
+            else "默认由节点协商推理路径。仅发现旧版节点时，自动改用目录匹配。",
             13,
             MUTED,
             wraplength=520,
         ).pack(fill="x", pady=(5, 2))
+        options = box(area)
+        options.pack(fill="x")
         self.allow_relay = _check(
-            area, "允许使用加密中继，提供发现服务时也为其他节点中继", self.relay
+            options, "允许使用加密中继，提供发现服务时也为其他节点中继", self.relay, "left"
         )
+        self.legacy_btn = _check(options, "仅用旧版目录匹配", self.legacy, "right")
+        if self.test_chain_config:
+            self.legacy_btn.pack_forget()
         label(
             area,
-            "共享会公开网络地址、设备公钥标识和模型匹配信息。计算伙伴可能接触推理内容，请勿输入敏感数据。",
+            "同一模型的参与者可见公网地址、UDP 端口、GPU 型号及共享预算。计算伙伴可能接触推理内容，请勿输入敏感数据。",
             13,
             INK,
             wraplength=520,
@@ -320,7 +331,7 @@ class SharePanel:
             self.hall.node_stop.configure(state="disabled", text="正在停止发现服务…")
             self.copy_btn.pack_forget()
             self.volunteer_status.set("正在停止发现服务…")
-            if self.waiting:
+            if self.job and self.job.session is None:
                 self.stop()
             self.node.stop()
             return
@@ -354,7 +365,7 @@ class SharePanel:
             if self.waiting:
                 self.handle(kind, value)
         elif kind == "end":
-            if self.waiting:
+            if self.job and self.job.session is None and not self.job.stopping.is_set():
                 self.stop()
             self.node = self.helper = self.seed = None
             self.discovery = self.last_discovery = None
@@ -390,10 +401,11 @@ class SharePanel:
 
     def _waiting(self):
         self.pending = area = box(self.body)
+        label(area, self.mode_note, 13, TEAL, True).pack(fill="x")
         label(area, self.node_message, 13, TEAL, wraplength=510).pack(fill="x", pady=(0, 14))
         for title, detail in (
             ("寻找 CC 节点", "先验证已知地址。没有可用节点时，自动读取 GitHub 公开清单。"),
-            ("匹配同一模型", "本次等待最长 10 分钟。双方各承担至少一层，合计需覆盖全部层。"),
+            ("匹配同一模型", "返回大厅可查看在线节点。匹配会在后台继续，直到你停止共享。"),
             ("联合试算", "核对模型文件和可用显存，加载分配的层。试算通过后就能提问。"),
         ):
             label(area, title, 15, INK, True).pack(fill="x")
@@ -401,6 +413,7 @@ class SharePanel:
 
     def _chat(self):
         self.chat = area = box(self.body)
+        label(area, self.mode_note, 13, TEAL, True).pack(fill="x")
         label(area, self.node_message, 12, TEAL, wraplength=510).pack(fill="x", pady=(0, 6))
         label(
             area, "双方轮流提问    ·    单轮上下文 2048    ·    最多生成 256 个词元", 13, MUTED
@@ -437,7 +450,7 @@ class SharePanel:
         self._display(self.settings)
         self.title.set(f"共享推理    ·    {self.hall.selected.title}")
         self.progress.set("选好模型和显存比例后，点右侧「开始共享」")
-        self.detail.set("使用同一份 GGUF 的设备可共同参与。每条推理路径当前使用两台显卡。")
+        self.detail.set("使用同一份 GGUF 的设备可共同参与。每条推理路径至少需要两台设备。")
         self.hall.status.set("加入后会自动匹配并按预算加载模型层，停止共享即可退出。")
 
     def toggle(self):
@@ -475,7 +488,11 @@ class SharePanel:
         app.save_budget()
         if app.page != "share":
             app.navigate("share")
-        self.model = app.selected.model
+        self.item = app.selected
+        self.model = self.item.model
+        app.listing.sharing_digest = self.model.digest
+        app.listing.sharing_reason = "正在加入…"
+        app.update_pool_status(self.model.digest, None)
         self._lock(True)
         self._write("")
         self.waiting = True
@@ -496,25 +513,30 @@ class SharePanel:
             self.seed,
             self.upnp.get(),
             self.discovery,
+            not (self.test_chain_config or self.legacy.get()),
         )
+        app.show_nodes()
 
     def _lock(self, active):
         app = self.hall
         self._network_controls(active or bool(self.node))
         state = "disabled" if active else "normal"
         for control in (
+            self.legacy_btn,
             app.slider,
             app.reset_btn,
             app.use_button,
             app.source_button,
-            *(tab[0] for tab in app.tabs.values()),
+            app.tabs["downloads"][0],
+            app.import_btn,
+            app.scan_btn,
         ):
             control.configure(state=state)
         app.save_btn.configure(state="normal", text="停止共享" if active else "开始共享")
         app.share_hint.configure(
-            text="停止会中断当前推理并释放显存。"
+            text="停止会中断当前共享并释放显存。"
             if active
-            else "公开地址，计算伙伴可能接触推理内容。"
+            else "同模型参与者可见公网 IP、端口、GPU 和预算。"
         )
 
     def stop(self):
@@ -524,6 +546,22 @@ class SharePanel:
         self.waiting = self.ready = False
         self.send_btn.configure(state="disabled")
         self.job.stop()
+        self._clear_registration()
+        self.hall.listing.sharing_reason = "正在停止…"
+        self.hall.update_pool_status(self.model.digest, None)
+
+    def _clear_registration(self):
+        self.pool_seed = self.own_pin = self.members = self.pool_mode = None
+        self.mode_note.set("")
+
+    def _direct_status(self, status=None):
+        # Without a directory, only this route can report availability.
+        digest = self.model.digest
+        status = status or self.hall.listing.pool_status.get(digest)
+        if status:
+            online, _, covered, layers = status
+            idle = int(self.ready and not self.busy)
+            self.hall.update_pool_status(digest, (online, idle, covered, layers))
 
     def ask(self):
         question = self.prompt.get().strip()
@@ -532,7 +570,12 @@ class SharePanel:
             self.started = monotonic()
             self._write(question + "\n\n")
             self.prompt.delete(0, "end")
-            self.job.submit("ask", question)
+            if self.test_chain_config:
+                self.test_pending = True
+                self.test_status.set("本机测试 CC · 正在预留")
+                self.job.submit("test_ask", (question, self.test_chain_config))
+            else:
+                self.job.submit("ask", question)
 
     def _write(self, text, append=False):
         self.answer.configure(state="normal")
@@ -562,6 +605,8 @@ class SharePanel:
             self.helper = self.seed = None
             self.node_message.set(f"{value} 本机发现服务已停止。")
         elif kind == "capacity":
+            self.hardware = value
+            value, _ = self.hardware
             self.detail.set(
                 f"预计本机最多承担 {value} / {self.model.layers} 层    ·    还需至少 {max(1, self.model.layers - value)} 层"
             )
@@ -570,16 +615,69 @@ class SharePanel:
             message, count = value
             self.progress.set(message)
             app.network.set("匹配中" if count else "发现中")
-        elif kind == "linked":
+            app.listing.sharing_reason = (
+                "清单读取失败" if "无法读取" in message else
+                "节点清单为空" if "清单为空" in message else
+                "目录未响应" if "暂未验证" in message else
+                "正在登记…" if count else "寻找目录…"
+            )
+            app.update_pool_status(self.model.digest, None)
+        elif kind == "pool_rejected":
+            self._clear_registration()
+            self.progress.set(value)
+            app.network.set("重试中")
+            app.listing.sharing_reason = "登记失败 · 重试"
+            app.update_pool_status(self.model.digest, None)
+        elif kind == "pool_seed":
+            self._clear_registration()
+            self.pool_seed = value
+            app.listing.sharing_reason = "已登记 · 查询中"
+            app.update_pool_status(self.model.digest, None)
+            app.refresh_pool_soon()
+        elif kind == "pool_mode":
+            mode, count = value
+            if mode == "direct":
+                self._clear_registration()
+                app.listing.sharing_reason = "正在更新直连路径…"
+                app.update_pool_status(self.model.digest, None)
+                app.refresh_pool_soon()
+            self.pool_mode = mode
+            self.mode_note.set({
+                "peers": f"节点协商 · 已验证 {count} 个 DHT 节点",
+                "legacy": "旧版目录匹配",
+                "direct": "目录连接中断 · 仅当前直连路径",
+            }[mode])
+            app.show_nodes()
+        elif kind == "pool_nodes":
+            self.own_pin, self.members = value
+            app.show_nodes()
+        elif kind == "pool_status":
+            if value[1] is None:
+                self._clear_registration()
+                app.listing.sharing_reason = "重新连接中"
+                self.handle("pool_wait", "公共算力池连接已断开，正在重新加入…")
+                app.refresh_pool_soon()
+            elif self.pool_mode == "direct":
+                self._direct_status(value[1])
+                return
+            app.update_pool_status(*value)
+        elif kind == "pool_wait":
+            self.waiting = self.ready = self.busy = False
+            self.loaded = 0
+            self.send_btn.configure(state="disabled")
+            self.prompt.configure(state="disabled")
+            self.progress.set(value)
+            app.network.set("已加入" if self.pool_seed else "重连中")
+            app.dot.itemconfigure("network", fill="#f2be73")
+        elif kind == "pool_plan":
             self.waiting = False
-            self.side, self.route = value
-            self.progress.set("已匹配，正在协商分层…")
-            self.detail.set(self.route)
+            count, nodes, start = value
+            self.progress.set("已分配公共推理路径，正在建立连接…")
+            self.detail.set(f"{nodes} 个节点    ·    本机第 {start + 1}–{start + count} 层")
             app.network.set("联合试算")
-        elif kind == "offer":
-            self.plan = f"本机 {value.count(self.side == 'head')} 层，伙伴 {value.count(self.side != 'head')} 层"
-            self.detail.set(f"{self.route}    ·    {self.plan}")
-            self.job.submit("share", self.model)
+        elif kind == "retiring":
+            self.ready = False
+            self.send_btn.configure(state="disabled")
         elif kind == "loading":
             self.progress.set("正在复核文件、加载模型并联合试算…")
         elif kind == "loaded":
@@ -590,42 +688,66 @@ class SharePanel:
             self.progress.set(f"联合试算通过    ·    共 {self.model.layers} 层")
             self._display(self.chat)
             self.prompt.configure(state="normal")
-            self.prompt.focus_set()
-            self.send_btn.configure(state="normal")
+            if app.page == "share":
+                self.prompt.focus_set()
+            self.send_btn.configure(state="disabled" if self.test_pending else "normal")
             app.dot.itemconfigure("network", fill=MINT)
             app.network.set("共享中")
-            app.status.set("两端均可提问。计算伙伴可能接触推理内容，请勿输入敏感信息。")
+            app.status.set("此路径的贡献节点均可提问。计算伙伴可能接触推理内容，请勿输入敏感信息。")
         elif kind in ("busy", "idle"):
             self.busy = kind == "busy"
-            self.send_btn.configure(state="disabled" if self.busy else "normal")
-            self.progress.set("双方正在共同推理…" if self.busy else "共享中    ·    可以继续提问")
+            self.send_btn.configure(
+                state="normal" if self.ready and not self.busy and not self.test_pending else "disabled"
+            )
+            self.progress.set("多个节点正在共同推理…" if self.busy else "共享中    ·    可以继续提问")
         elif kind == "answer":
             self._write(value or "模型未返回文字。", append=True)
             app.status.set(f"共同推理完成，用时 {monotonic() - self.started:.2f} 秒。")
+        elif kind == "test_cc":
+            phase = {
+                "held": "已预留", "rejoining": "等待重组", "rerouted": "沿用原订单",
+                "settled": "分账已确认", "refunded": "退款已确认", "expired": "预留已到期并退款",
+                "check_order": "请核对链上订单",
+            }[value["state"]]
+            self.test_status.set(f"本机测试 CC · {phase} · {value['order']}")
+        elif kind == "test_cc_end":
+            self.test_pending = False
+            if self.ready and not self.busy:
+                self.send_btn.configure(state="normal")
         elif kind == "quota":
             self.last_answer = value
         elif kind == "rejected":
             command, message = value
-            if command == "ask" and not self.busy:
+            if command == "ask" and self.ready and not self.busy and not self.test_pending:
                 self.send_btn.configure(state="normal")
             elif command == "share":
                 self.stop()
             app.status.set(message)
+        if self.pool_mode == "direct" and kind in ("ready", "retiring", "busy", "idle"):
+            self._direct_status()
 
     def _finish(self, error):
         app = self.hall
         stopped = self.job.stopping.is_set()
+        digest = self.model.digest
+        self._clear_registration()
+        self.item = self.hardware = None
         self.job = self.model = None
+        app.listing.sharing_digest = app.listing.sharing_reason = ""
+        app.update_pool_status(digest, None)
+        app.refresh_pool_soon()
         if not self.node:
             self.helper = self.seed = None
         self.node_message.set("")
         self.waiting = self.ready = self.busy = False
+        self.test_pending = False
         self.loaded = 0
         self.prompt.configure(state="normal")
         self.prompt.delete(0, "end")
         self.send_btn.configure(state="disabled")
         self._write("")
         self._lock(False)
+        app.select(app.selected)
         self.show()
         app.dot.itemconfigure("network", fill="#f2be73")
         app.network.set("未共享")

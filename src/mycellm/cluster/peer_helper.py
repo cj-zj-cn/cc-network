@@ -13,7 +13,8 @@ from typing import NamedTuple
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
-from . import pool_exchange
+from . import directory_sync, model_dht, pool_exchange
+from .public_directory import Directory
 from .peer_wire import (
     ADDRESS,
     ASSIST,
@@ -160,7 +161,9 @@ class Helper(Server):
         advertised=None,
         operator=False,
     ):
-        super().__init__(ASSIST, key, self._accept, 2 * max_pairs + 8)
+        self._pool_edges = 128
+        # Public enrollment has a service-wide connection budget, not a per-model cap.
+        super().__init__(ASSIST, key, self._accept, 1024 if allow_match else 2 * max_pairs + 8)
         self._pin = hashlib.sha256(key.public_key().public_bytes_raw()).digest()
         self._max_pairs = max_pairs
         self._max_bytes = max_bytes
@@ -172,6 +175,10 @@ class Helper(Server):
         self._operator_key = key if operator and allow_match else None
         self.exchange = None
         self._rooms = {}
+        self._pool_waiting = {}
+        self.directory = Directory(self) if allow_match else None
+        self.federation = directory_sync.Federation(self, key) if allow_match else None
+        self.dht = model_dht.Index(self, key) if allow_match else None
         self._tasks = set()
         self.bytes_forwarded = 0
         self._closed_helper = False
@@ -187,6 +194,9 @@ class Helper(Server):
                 self.local_seed = _SharedLocalSeed(transport.address, self._pin)
             self.exchange = pool_exchange.Exchange(self.seed, self._operator_key)
             self.exchange.connection_made(transport)
+        if self.federation:
+            self.federation.start()
+            self.dht.start()
 
     def datagram_received(self, data, addr):
         if self.exchange is not None and data.startswith(pool_exchange.PREFIX):
@@ -232,7 +242,7 @@ class Helper(Server):
 
     async def _register(self, channel):
         try:
-            async with asyncio.timeout(HANDSHAKE_TIMEOUT):
+            async with asyncio.timeout(HANDSHAKE_TIMEOUT) as admission:
                 role, relay = await channel.read(2)
                 if relay not in (0, 1):
                     raise ValueError
@@ -245,6 +255,39 @@ class Helper(Server):
                         raise ValueError
                     pack_address(channel.address)
                 if self._allow_match:
+                    if role == ord("K"):
+                        return await self.dht.serve(channel)
+                    if role == ord("C"):
+                        admission.reschedule(None)
+                        return await self.directory.join(channel, bool(relay), federated=True,
+                                                         negotiated=True)
+                    if role == ord("G"):
+                        return await self.federation.serve(channel)
+                    if role in (ord("P"), ord("N")):
+                        admission.reschedule(None)
+                        return await self.directory.join(channel, bool(relay), federated=role == ord("N"))
+                    if role == ord("S"):
+                        digest = await channel.read(32)
+                        channel.write(self.directory.status(digest))
+                        return
+                    if role in (ord("D"), ord("V")):
+                        count = (await channel.read(1))[0]
+                        if not 0 < count <= 64:
+                            raise ValueError("invalid model query")
+                        channel.limit = 2080
+                        channel.write(b"+")
+                        keys = await channel.read(count * 32)
+                        channel.write(b"".join(self.directory.status(keys[i:i + 32])
+                                               for i in range(0, len(keys), 32)))
+                        return
+                    if role == ord("E"):
+                        token = await channel.read(32)
+                        index = (await channel.read(1))[0]
+                        offer = await MatchOffer.read(channel)
+                        if local:
+                            await self._verify_local(channel, offer)
+                        self._pool_edge(token, index, channel, offer.pin, bool(relay))
+                        return
                     if role != ord("M"):
                         raise PermissionError
                     offer = await MatchOffer.read(channel)
@@ -276,6 +319,36 @@ class Helper(Server):
                     self._pair(token, channel, bool(relay), offer)
         except (OSError, ValueError, RuntimeError, InvalidSignature):
             channel.close()
+
+    def _pool_edge(self, token, index, channel, pin, relay):
+        self.directory.edge(token, index, channel, pin, relay)
+        if token in self._rooms or channel._pending:
+            raise PermissionError("pool edge is already in use")
+        peers = self._pool_waiting.setdefault(token, {})
+        if index in peers:
+            raise PermissionError("duplicate pool edge")
+        channel.limit = 0
+        peers[index] = channel, relay
+        channel.on_close = lambda: self._drop_pool_edge(token)
+        if len(peers) < 2:
+            return
+        del self._pool_waiting[token]
+        (head, head_relay), (worker, worker_relay) = peers[0], peers[1]
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + self._max_seconds
+        expiry = loop.call_at(deadline, self._drop, token)
+        self._rooms[token] = _Room(head, self._allow_relay and head_relay, expiry, deadline)
+        try:
+            self._pair(token, worker, worker_relay, None)
+        except (OSError, ValueError):
+            self._drop(token)
+            worker.close()
+            raise
+
+    def _drop_pool_edge(self, token):
+        for channel, _ in self._pool_waiting.pop(token, {}).values():
+            channel.close()
+        self._drop(token)
 
     def _wait(self, channel, relay, offer):
         if self.pair_count >= self._max_pairs:
@@ -347,6 +420,12 @@ class Helper(Server):
                 self.exchange.close()
             for token in list(self._rooms):
                 self._drop(token)
+            for token in list(self._pool_waiting):
+                self._drop_pool_edge(token)
+            if self.directory:
+                self.directory.close()
+                await self.dht.close()
+                await self.federation.close()
             super().close()
             for task in self._tasks:
                 task.cancel()

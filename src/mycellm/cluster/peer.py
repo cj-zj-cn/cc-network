@@ -160,8 +160,9 @@ class _Endpoint(asyncio.DatagramProtocol):
             self.helper.write((b"J" if token else b"H") + bytes([allow_relay]) + token)
             return token or await self.helper.read(32)
 
-    async def meet(self, allow_relay, *, matched=False):
-        mode = (await self.helper.read(1))[0]
+    async def meet(self, allow_relay, *, matched=False, mode=None):
+        if mode is None:
+            mode = (await self.helper.read(1))[0]
         addr = self.helper.address
         if mode in (0, 1) and not is_shared_ipv4(addr[0]):
             candidate = unpack_address(await self.helper.read(ADDRESS.size))
@@ -559,6 +560,51 @@ async def match(
             link = await owner.accept()
         link.matched_digest = digest.lower()
         return link, "head" if side == b"H" else "tail"
+    except BaseException:
+        if owner:
+            await owner.close()
+        else:
+            await endpoint.shutdown()
+        raise
+
+
+def pool_endpoint(seed, allow_lan, relay):
+    address, pin = resolve_seed(seed, _match=True)
+    if isinstance(seed, _SharedLocalSeed):
+        if not allow_lan or not relay:
+            raise PermissionError("本机映射节点需要允许本地连接和中继")
+        local = address[0], 0
+    else:
+        local = _outbound(address, allow_lan)
+    endpoint = _open(local)
+    endpoint.helper = client(address, ASSIST)
+    return endpoint, address, pin
+
+
+async def pool_edge(seed, token, remote_pin, *, key, head, relay, allow_lan):
+    """Connect a leased edge, pinning the actual contributor on end-to-end QUIC."""
+    endpoint, address, pin = pool_endpoint(seed, allow_lan, relay)
+    owner = None
+    try:
+        async with asyncio.timeout(CONNECT_TIMEOUT * 2):
+            await endpoint.helper.establish(endpoint.transport, pin)
+            fingerprint = hashlib.sha256(key.public_key().public_bytes_raw()).digest()
+            offer = MatchOffer(token, 2, 1, fingerprint, bytes(32))
+            endpoint.helper.write(b"E" + bytes((relay,)) + token + bytes((not head,)) + offer.encode())
+            mode = await endpoint.helper.read(1)
+            if mode == b"L" and allow_lan and relay:
+                from .pool_node import sign_local
+
+                challenge = await endpoint.helper.read(32)
+                endpoint.helper.write(sign_local(pin, offer, challenge))
+                mode = await endpoint.helper.read(1)
+            await endpoint.meet(relay, matched=True, mode=mode[0])
+        secret = hashlib.sha256(b"CC-public-edge/1" + token).digest()
+        if not head:
+            return await _connect(endpoint, key, remote_pin, secret, address)
+        owner = Host(endpoint, key, secret=secret, peer_pin=remote_pin)
+        endpoint.helper.on_close = owner._ready.set
+        return await owner.accept()
     except BaseException:
         if owner:
             await owner.close()

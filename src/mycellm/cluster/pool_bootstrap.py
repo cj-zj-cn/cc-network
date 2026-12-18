@@ -4,13 +4,16 @@ from __future__ import annotations
 
 import asyncio
 from collections import deque
+from collections.abc import Iterable
 from dataclasses import dataclass
+from itertools import islice
 import json
 import os
 from pathlib import Path
 import stat
 import tempfile
-from time import time
+from threading import Lock
+from time import monotonic, time
 
 import httpx
 
@@ -29,6 +32,7 @@ _CACHE_TTL = 7 * 86400
 _CACHE_SIZE = 32
 _PROBES = 4
 _CANDIDATES = 64
+_HINT_RETRY = 10
 
 
 async def _download():
@@ -49,6 +53,11 @@ async def _download():
                         raise ValueError
                     data.extend(chunk)
                 return pool_discovery.parse_manifest(data)
+
+
+def _cache_path():
+    base = Path(os.environ.get("LOCALAPPDATA", Path.home()))
+    return base / "CC Network" / "pool" / "peers-v1.json"
 
 
 def _load(path):
@@ -74,6 +83,11 @@ def _load(path):
         return cached
     except (ValueError, OSError, RecursionError):
         return {}
+
+
+def cached_seeds() -> list[Seed]:
+    """Fresh public address/pin pairs. Callers must still authenticate each connection."""
+    return list(_load(_cache_path()))
 
 
 def _save(path, verified):
@@ -105,6 +119,7 @@ class _Candidate:
     failures: int = 0
     live: bool = False
     trusted: bool = False
+    published: bool = False  # A cached or referred volunteer is not a shared bootstrap.
 
 
 class Discovery:
@@ -112,18 +127,57 @@ class Discovery:
         self._helper = helper
         self._emit = emit
         self._visible = ()
+        self._published = ()
+        own = getattr(helper, "seed", None)
+        self._own = (resolve_seed(own),) if own and pool_exchange.valid_seed(own) else ()
+        self._bindings = self._own
         self._nodes: dict[Seed, _Candidate] = {}
         self._retired = deque(maxlen=_CANDIDATES)
+        self._inbox: dict[Seed, None] = {}
+        self._lock = Lock()
+        self._replace_after = 0
         self._status = ""
-        base = Path(os.environ.get("LOCALAPPDATA", Path.home()))
-        self._path = base / "CC Network" / "pool" / "peers-v1.json"
+        self._path = _cache_path()
 
     def snapshot(self) -> list[Seed]:
         # A separate hall job may read this immutable snapshot from its own loop.
-        return list(self._visible)
+        now = monotonic()
+        return [seed for seed, expiry in self._visible if expiry > now]
+
+    def bindings(self) -> dict[tuple[str, int], bytes]:
+        """Return protected public address pins. A binding alone is not a live peer."""
+        return dict(self._bindings)
+
+    def published(self) -> tuple[Seed, ...]:
+        """Accepted manifest bindings for ranking, never evidence of liveness."""
+        return self._published
+
+    def introduce(self, seeds: Iterable[Seed]) -> None:
+        """Queue authenticated referrals from any loop. Only run() can probe them."""
+        valid = [
+            resolve_seed(seed)
+            for seed in islice(seeds, _CANDIDATES)
+            if pool_exchange.valid_seed(seed)
+        ]
+        with self._lock:
+            for seed in valid:
+                if len(self._inbox) >= _CANDIDATES:
+                    break
+                self._inbox[seed] = None
 
     def _publish(self, message):
-        self._visible = tuple(s for s, node in self._nodes.items() if node.live)
+        # A referral must not substitute another key even for an offline peer.
+        trusted = (s for s, node in self._nodes.items() if node.trusted)
+        self._bindings = (*self._own, *self._retired, *trusted)
+        self._published = tuple(s for s, node in self._nodes.items() if node.published)
+        # Allow one refresh interval for queued rechecks. A failed probe removes
+        # the peer immediately, even when its previous proof has time left.
+        now = monotonic()
+        self._visible = tuple(
+            (s, node.due + _REFRESH)
+            for s, node in self._nodes.items()
+            if node.live and node.due + _REFRESH > now
+        )
         if self._visible:
             message = f"已验证 {len(self._visible)} 个 CC 节点，等待共享同一模型的伙伴。"
         if message != self._status:
@@ -156,6 +210,7 @@ class Discovery:
             if old == seed:
                 if published:
                     other.trusted = True
+                    other.published = True
                 return
             if published and not other.trusted and (addr == address or key == pin):
                 superseded.append(old)
@@ -168,18 +223,24 @@ class Discovery:
         for old in superseded:
             del self._nodes[old]
         if len(self._nodes) >= _CANDIDATES:
-            # Only reviewed entries can displace failed probes. Prefer dropping
-            # unverified hints. Keep recent trusted bindings across eviction.
-            if not published:
+            # Allow slow turnover of failed, never-verified hints. Only reviewed
+            # entries can evict a trusted binding. Never replace an active probe.
+            if not published and monotonic() < self._replace_after:
                 return
-            failed = [(s, n) for s, n in self._nodes.items() if n.failures and s not in pending]
+            failed = [
+                (s, n)
+                for s, n in self._nodes.items()
+                if n.failures and (published or not n.trusted) and s not in pending
+            ]
             if not failed:
                 return
             old, node = min(failed, key=lambda pair: (pair[1].trusted, pair[1].seen))
             if node.trusted:
                 self._retired.append(old)
+            if not published:
+                self._replace_after = monotonic() + _HINT_RETRY
             del self._nodes[old]
-        self._nodes[seed] = _Candidate(seen, trusted=published or bool(seen))
+        self._nodes[seed] = _Candidate(seen, trusted=published or bool(seen), published=published)
 
     async def _probe(self, seed):
         helper = self._active()
@@ -197,7 +258,7 @@ class Discovery:
                 # NAT may rewrite our mapped source port. Try once anonymously.
         return await pool_exchange.probe(seed)
 
-    def _verified(self, seed, hints, now):
+    def _verified(self, seed, hints, now, pending):
         for other, previous in self._nodes.items():
             if other[1] == seed[1]:
                 previous.seen = 0
@@ -206,14 +267,13 @@ class Discovery:
         node.live, node.failures = True, 0
         node.seen, node.due = int(time()), now + _REFRESH
         for hint in hints:
-            self._offer(hint)
+            self._offer(hint, pending=pending)
 
     async def run(self):
         """Start only on opt-in. The caller owns this task and the helper's lifetime."""
-        loop = asyncio.get_running_loop()
         self._nodes.clear()
         self._retired.clear()
-        self._publish("正在寻找 CC 节点…")
+        self._replace_after = 0
         for seed, seen in _load(self._path).items():
             self._offer(seed, seen)
         try:
@@ -221,15 +281,31 @@ class Discovery:
                 self._offer(seed, published=True)
         except ValueError:
             pass  # An invalid legacy file cannot block the independent HTTPS path.
+        self._publish("正在寻找 CC 节点…")
         pending = {}
         github_at = 0
         try:
             while True:
+                with self._lock:
+                    inbox, self._inbox = self._inbox, {}
+                for seed in inbox:
+                    self._offer(seed, pending=pending.values())
                 if helper := self._active():
                     for seed in helper.exchange.recent():
-                        self._offer(seed)
-                now = loop.time()
-                live = {seed[1] for seed in self._visible}
+                        self._offer(seed, pending=pending.values())
+                now = monotonic()
+                live = {seed[1] for seed in self.snapshot()}
+                # Try every known contact once before HTTPS. Slow probes can
+                # outlast the first retry delay, so don't wait for an empty
+                # queue when all contacts have already failed.
+                if (
+                    not live
+                    and now >= github_at
+                    and len(pending) < _PROBES
+                    and None not in pending.values()
+                    and all(node.failures for node in self._nodes.values())
+                ):
+                    pending[asyncio.create_task(_download())] = None
                 probing = {seed[1] for seed in pending.values() if seed is not None}
                 for seed, node in sorted(self._nodes.items(), key=lambda item: item[1].due):
                     if len(pending) >= _PROBES or node.due > now:
@@ -238,8 +314,6 @@ class Discovery:
                     if pin not in probing and (node.live or pin not in live):
                         probing.add(pin)
                         pending[asyncio.create_task(self._probe(seed))] = seed
-                if not pending and not self._visible and now >= github_at:
-                    pending[asyncio.create_task(_download())] = None
                 if not pending:
                     await asyncio.sleep(_TICK)
                     continue
@@ -248,7 +322,7 @@ class Discovery:
                 )
                 if not done:
                     continue
-                now = loop.time()
+                now = monotonic()
                 changed = False
                 message = "暂未验证到可用的 CC 节点，将自动重试。"
                 for task in done:
@@ -284,7 +358,7 @@ class Discovery:
                         node.failures = min(5, node.failures + 1)
                         node.due = now + 10 * 2 ** (node.failures - 1)
                     else:
-                        self._verified(seed, hints, now)
+                        self._verified(seed, hints, now, pending.values())
                         changed = True
                 if changed:
                     verified = [(s, c.seen) for s, c in self._nodes.items() if c.seen]
@@ -293,6 +367,8 @@ class Discovery:
                 self._publish(message)
         finally:
             self._visible = ()
+            self._published = ()
+            self._bindings = self._own
             for task in pending:
                 task.cancel()
             await asyncio.gather(*pending, return_exceptions=True)

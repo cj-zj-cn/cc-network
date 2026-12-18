@@ -26,13 +26,18 @@ def _environment(exe: Path) -> dict[str, str]:
 class _Worker:
     """One local, single-use, single-sequence child with strictly ordered requests."""
 
-    def __init__(self, exe: Path, model: Path, cut: int, side: str, gpu: bool):
+    def __init__(self, exe: Path, model: Path, cut: int, side: str, gpu: bool, *, end=None):
         if type(cut) is not int or not 0 < cut < 512:
             raise ValueError("invalid layer cut")
-        if side not in ("head", "tail", "reference") or type(gpu) is not bool:
+        if side not in ("head", "middle", "tail", "reference") or type(gpu) is not bool:
             raise ValueError("invalid worker configuration")
+        if (side == "middle" and (type(end) is not int or not cut < end < 512)) or (
+            side != "middle" and end is not None
+        ):
+            raise ValueError("invalid middle layer range")
         self.exe, self.model = Path(exe).resolve(), Path(model).resolve()
         self.side, self.cut, self.gpu = side, cut, gpu
+        self.end = end
         self.layers = self.width = self.loaded_layers = self.vocab_size = self.weight_bytes = 0
         self._proc: asyncio.subprocess.Process | None = None
         self._launch: asyncio.Task | None = None
@@ -50,6 +55,7 @@ class _Worker:
                 str(self.cut),
                 self.side,
                 "gpu" if self.gpu else "cpu",
+                *([str(self.end)] if self.end is not None else []),
                 cwd=self.exe.parent,
                 env=_environment(self.exe),
                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
@@ -63,10 +69,11 @@ class _Worker:
                 self._proc = await asyncio.shield(self._launch)
                 frame = await self._receive(b"1", _READY.size)
                 layers, width, vocab, first, count, gpu, weights = _READY.unpack(frame)
-                start = self.cut if self.side == "tail" else 0
-                end = self.cut if self.side == "head" else layers
+                start = self.cut if self.side in ("tail", "middle") else 0
+                end = self.end or (self.cut if self.side == "head" else layers)
                 if not (
                     self.cut < layers <= 512
+                    and end <= layers
                     and 0 < width <= 16384
                     and 0 < vocab <= 1 << 24
                     and first == start
@@ -119,7 +126,7 @@ class _Worker:
 
     async def tokenize(self, text: str) -> list[int]:
         data = text.encode("utf-8")
-        if self.side == "tail" or not 0 < len(data) <= 128 * 1024:
+        if self.side in ("tail", "middle") or not 0 < len(data) <= 128 * 1024:
             raise ValueError("invalid tokenizer request")
         reply = await self._request(b"E", data, 4 * _CONTEXT)
         if reply and len(reply) % 4 == 0:
@@ -130,7 +137,7 @@ class _Worker:
         raise RuntimeError("invalid tokenizer response")
 
     async def piece(self, token: int) -> bytes:
-        if self.side == "tail" or type(token) is not int or not 0 <= token < self.vocab_size:
+        if self.side in ("tail", "middle") or type(token) is not int or not 0 <= token < self.vocab_size:
             raise ValueError("invalid token")
         return await self._request(b"P", struct.pack("<i", token), 4096)
 
@@ -182,10 +189,10 @@ class _Worker:
 class Shard(_Worker):
     """Start with an already verified local model held locked by the caller."""
 
-    def __init__(self, exe: Path, model: Path, cut: int, side: str, gpu: bool):
-        if side not in ("head", "tail"):
-            raise ValueError("expected head or tail")
-        super().__init__(exe, model, cut, side, gpu)
+    def __init__(self, exe: Path, model: Path, cut: int, side: str, gpu: bool, *, end=None):
+        if side not in ("head", "middle", "tail"):
+            raise ValueError("expected head, middle or tail")
+        super().__init__(exe, model, cut, side, gpu, end=end)
 
     async def wait_closed(self) -> None:
         """Wake the session when an otherwise idle worker exits."""
@@ -201,9 +208,22 @@ class Shard(_Worker):
         return data
 
     async def tail(self, data: bytes) -> int:
-        if self.side != "tail" or not self.width or not isinstance(data, bytes):
-            raise ValueError("tail worker and FP16 bytes required")
+        if self.side != "tail":
+            raise ValueError("tail worker required")
+        return await self._sample(b"T", data, self._activation_count(data))
+
+    async def middle(self, data: bytes) -> bytes:
+        if self.side != "middle":
+            raise ValueError("middle worker required")
+        count = self._activation_count(data)
+        result = await self._request(b"M", data, len(data))
+        self._used += count
+        return result
+
+    def _activation_count(self, data: bytes) -> int:
+        if not self.width or not isinstance(data, bytes):
+            raise ValueError("FP16 bytes required")
         count, remainder = divmod(len(data), 2 * self.width)
         if remainder or not 0 < count <= _CONTEXT - self._used:
             raise ValueError("invalid activation size or context exceeded")
-        return await self._sample(b"T", data, count)
+        return count

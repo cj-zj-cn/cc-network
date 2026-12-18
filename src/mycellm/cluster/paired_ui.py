@@ -59,6 +59,7 @@ class _Activity:
     def __init__(self, events, action, *args):
         self.events = events
         self.loop = self.main = self.session = None
+        self.test_order = None
         self.stopping = threading.Event()
         threading.Thread(target=self._run, args=(action, args), daemon=False).start()
 
@@ -127,14 +128,31 @@ class _Activity:
 
     def submit(self, kind, value):
         async def perform():
+            if kind == "test_ask":
+                from .test_chain_inference import run_order
+
+                if self.test_order is not None:
+                    return
+                self.test_order = asyncio.current_task()
+                try:
+                    self.emit("answer", await run_order(self, *value))
+                except (OSError, ValueError, RuntimeError, KeyError) as error:
+                    self.emit("rejected", ("ask", _message(error)))
+                finally:
+                    self.test_order = None
+                    self.emit("test_cc_end")
+                return
             try:
+                session = self.session
+                if session is None:
+                    raise PermissionError("当前推理路径已结束")
                 if kind == "confirm":
-                    self.session.confirm(value)
+                    session.confirm(value)
                     self.emit("confirmed")
                 elif kind == "share":
-                    self.session.share(value)
+                    session.share(value)
                 elif kind == "ask":
-                    self.emit("answer", await self.session.ask(value))
+                    self.emit("answer", await session.ask(value))
             except (RuntimeError, ValueError, OSError) as error:
                 message = _message(error)
                 if type(error) is RuntimeError:

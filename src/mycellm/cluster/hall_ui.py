@@ -12,7 +12,7 @@ import tkinter as tk
 from tkinter import filedialog, ttk
 import webbrowser
 
-from . import desktop_settings, hall_download, hall_local, runtime
+from . import desktop_settings, hall_download, hall_local, public_pool, runtime
 from .hall_catalog import Catalog, Preferences
 from .hall_share import SharePanel
 from .hall_widgets import (
@@ -27,6 +27,7 @@ from .hall_widgets import (
     TEAL,
     WHITE,
     ModelList,
+    NodeList,
     action,
     artwork,
     box,
@@ -95,6 +96,8 @@ class Hall:
         self.cancel = threading.Event()
         self.events = SimpleQueue()
         self.running = set()
+        self._pool_refresh = 0 if start else float("inf")
+        self._pool_epoch = 0
         self.percent = tk.IntVar(root, self.prefs.percent)
         self.public_node = tk.BooleanVar(root, self.prefs.upnp)
         self.public_node.trace_add("write", self._save_network)
@@ -214,15 +217,18 @@ class Hall:
         entry.bind("<Return>", lambda _: self.use() if self.rows() else None)
         footer = box(area, PAPER)
         footer.pack(side="bottom", fill="x", pady=(10, 0))
-        label(footer, "双击模型查看使用方式", 12, MUTED).pack(side="left")
-        action(
+        self.list_hint = label(footer, "双击模型查看使用方式", 12, MUTED)
+        self.list_hint.pack(side="left")
+        self.scan_btn = action(
             footer, "重新扫描", self.refresh, "plain", pady=2, padx=4, font=(FONT, -13, "bold")
-        ).pack(side="right")
+        )
+        self.scan_btn.pack(side="right")
         label(footer, self.scan_message, 12, MUTED, width=1).pack(
             side="right", fill="x", expand=True, padx=12
         )
         self.listing = ModelList(area, self.select, self.use)
         self.listing.pack(fill="both", expand=True)
+        self.nodes = NodeList(area)
 
     def _placeholder(self):
         if not self.search.get() and self.root.focus_get() != self.query:
@@ -241,6 +247,8 @@ class Hall:
         info.pack(fill="x")
         self.file_info = label(info, "", 13, INK, width=1)
         self.file_info.pack(fill="x")
+        self.pool_info = label(info, "", 12, MUTED, width=1)
+        self.pool_info.pack(fill="x", pady=(3, 0))
         line = box(info)
         line.pack(fill="x", pady=(3, 10))
         self.sha = label(line, "", 12, MUTED, width=1)
@@ -255,7 +263,7 @@ class Hall:
         self.use_button.pack(side="left", fill="x", expand=True)
         self.source_button = action(line, "下载模型", self._source)
         self.source_button.pack(side="right", padx=(9, 0), fill="x", expand=True)
-        gpu = box(self.side, padx=18, pady=11)
+        gpu = box(self.side, padx=18, pady=6)
         gpu.pack(fill="both", expand=True, pady=(10, 0))
         row = box(gpu)
         row.pack(fill="x")
@@ -314,7 +322,7 @@ class Hall:
         self.blocks.bind("<Configure>", lambda _: self._capacity())
         self.save_btn = action(gpu, "开始共享", lambda: self.share.toggle(), "teal", pady=6)
         self.save_btn.pack(side="bottom", fill="x", pady=(6, 0))
-        self.share_hint = label(gpu, "公开地址，计算伙伴可能接触推理内容。", 12, MUTED)
+        self.share_hint = label(gpu, "同模型参与者可见公网 IP、端口、GPU 和预算。", 12, MUTED)
         self.share_hint.pack(side="bottom", fill="x")
         self.public_btn = tk.Checkbutton(
             gpu,
@@ -542,6 +550,9 @@ class Hall:
         self.answer.pack(fill="both", expand=True)
 
     def use(self):
+        if self.share.job:
+            self.navigate("share")
+            return
         if self.page != "use" and (self.page == "downloads" or self.rows()):
             self.navigate("use")
 
@@ -609,10 +620,11 @@ class Hall:
         self._run(job, lambda emit: asyncio.run(respond(emit)))
 
     def navigate(self, key):
-        if self.share.job:
-            self.status.set("请先停止共享或助连，再切换模型。")
+        sharing = bool(self.share.job)
+        if sharing and key not in ("global", "local", "share"):
+            self.status.set("请先停止当前共享，再下载或使用其他模型。")
             return
-        if self.page == "share" and key != "share":
+        if not sharing and self.page == "share" and key != "share":
             self.share._write("")
         if self.chat_job:
             self.chat_job.set()
@@ -632,18 +644,24 @@ class Hall:
             self.search.set("")
             self.list_page.pack(fill="both", expand=True)
             self.status.set(
-                "浏览模型无需下载文件，也不会占用显卡。"
+                f"正在后台共享 {self.share.item.title}。点击「共享推理」返回。"
+                if sharing
+                else "浏览模型无需下载文件，也不会占用显卡。"
                 if key == "global"
                 else "仅显示已校验的本机模型。"
             )
+            self.refresh_pool_soon()
         elif key == "downloads":
             self.select(self.catalog.first)
             self.download_page.pack(fill="both", expand=True)
             self.status.set("当前支持自动下载 Qwen2.5 14B 的 Q4_K_M 版本。")
         elif key == "share":
             self.share.page.pack(fill="both", expand=True)
-            self.select(self.selected)
-            self.share.show()
+            self.select(self.share.item if sharing else self.selected)
+            if sharing:
+                self.status.set("返回大厅可查看在线节点，当前共享会继续运行。")
+            else:
+                self.share.show()
         else:
             self.select(self.selected)
             self.use_page.pack(fill="both", expand=True)
@@ -663,8 +681,74 @@ class Hall:
             self.selected = rows[0]
         self.select(self.selected)
 
+    def update_pool_status(self, digest, value):
+        if value is None:
+            self.listing.pool_status.pop(digest, None)
+        else:
+            self.listing.pool_status[digest] = value
+        self._render_pool_status()
+        self.listing.paint()
+        self.show_nodes()
+
+    def show_nodes(self):
+        """Render only data belonging to the live registration, never a catalog lookup."""
+        share = self.share
+        if not share.job or share.job.stopping.is_set():
+            self.nodes.render("", "", ())
+            self.nodes.pack_forget()
+            self.list_hint.configure(text="双击模型查看使用方式")
+            return
+        if not self.nodes.winfo_manager():
+            self.nodes.pack(side="bottom", fill="x", pady=(10, 0), before=self.listing)
+        self.list_hint.configure(
+            text="IP 和端口来自上次登记，直连时可能不同 · 算力按预算估算"
+            if share.pool_mode == "direct"
+            else "IP 和端口来自登记连接 · 算力按共享预算估算"
+        )
+        status = self.listing.pool_status.get(share.model.digest)
+        pending = not share.pool_seed and share.pool_mode != "direct"
+        note = "待登记" if pending else "正在获取节点…"
+        rows = []
+        if share.members is not None:
+            members = sorted(share.members, key=lambda node: (node.pin != share.own_pin, node.pin))
+            online = status[0] if status else len(members)
+            note = f"{online} 台在线" if online == len(members) else f"显示 {len(members)} / {online} 台"
+            for node in members:
+                rows.append((
+                    "本机" if node.pin == share.own_pin else node.pin.hex()[:7],
+                    node.ip or "未公开", node.port or "—", node.gpu or "未上报",
+                    size(node.budget_bytes) if node.budget_bytes else "—",
+                    f"{node.capacity}/{node.layers} 层",
+                ))
+        elif share.hardware:
+            capacity, (name, budget) = share.hardware
+            if share.own_pin:
+                note = "旧版目录仅提供汇总"
+            rows.append(("本机", "待登记" if pending else "—", "—", name, size(budget),
+                         f"{capacity}/{share.model.layers} 层"))
+        if share.pool_mode:
+            note = f"{share.mode_note.get()} · {note}"
+        self.nodes.render(share.item.title, note, tuple(rows))
+
+    def _render_pool_status(self):
+        item = self.selected
+        value = self.listing.pool_status.get(item.digest)
+        if value is None:
+            self.pool_info.configure(
+                text=f"共享算力 · {self.listing.unavailable(item)}"
+                if item.digest else "需加载并校验 GGUF，按文件摘要查询算力"
+            )
+            return
+        online, idle, covered, layers = value
+        total = layers or (item.model.layers if item.model else 48 if item.automatic else 0)
+        coverage = f"理论覆盖 {covered}/{total} 层" if total else "层覆盖待查"
+        direct = self.share.pool_mode == "direct" and item.digest == self.listing.sharing_digest
+        scope = "当前直连 · " if direct else ""
+        self.pool_info.configure(text=f"{scope}在线 {online} · 可用路径 {idle} · {coverage}")
+
     def select(self, item):
         self.selected = item
+        self._render_pool_status()
         rows = self.rows()
         empty = (
             "未找到匹配的模型，请更换关键词。"
@@ -673,7 +757,7 @@ class Hall:
         )
         self.listing.update_rows(rows, item, empty)
         self._download_state()
-        if not rows and self.page in ("global", "local"):
+        if not rows and self.page in ("global", "local") and not self.share.job:
             self.side.grid_remove()
             return
         self.side.grid()
@@ -687,7 +771,8 @@ class Hall:
         )
         self.copy.configure(state="normal" if digest else "disabled")
         self.use_button.configure(
-            state="disabled" if self.page == "use" or self.share.job else "normal"
+            text="返回共享推理" if self.share.job else "使用模型",
+            state="disabled" if self.page == "use" or (self.share.job and self.page == "share") else "normal",
         )
         self.source_button.configure(
             text="打开目录" if item.model else "下载模型" if item.automatic else "查看来源",
@@ -841,6 +926,25 @@ class Hall:
         self.running.add(key)
         threading.Thread(target=worker, daemon=True).start()
 
+    def refresh_pool_soon(self):
+        if self._pool_refresh != float("inf"):
+            self._pool_refresh = 0
+            self._pool_epoch += 1
+
+    def _browse_pool(self):
+        self._pool_refresh = monotonic() + 15
+        active = self.listing.sharing_digest
+        digests = tuple(dict.fromkeys(
+            item.digest for item in [self.selected, *self.rows()] if item.digest and item.digest != active
+        ))[:64]
+        seed = self.share.pool_seed or self.share.seed
+        epoch = self._pool_epoch
+
+        def lookup(emit):
+            return epoch, asyncio.run(public_pool.browse_hall(digests, seed))
+
+        self._run("pool", lookup)
+
     def _drain(self):
         while True:
             try:
@@ -875,6 +979,12 @@ class Hall:
         if self.stopping.is_set() and not self._cleanup_pending():
             self.root.destroy()
             return
+        if (
+            not self.stopping.is_set() and self.page in ("global", "local")
+            and "pool" not in self.running
+            and monotonic() >= self._pool_refresh
+        ):
+            self._browse_pool()
         # A stalled stream generates no events. Never leave an old rate on screen.
         if self._speed_expires is not None and monotonic() >= self._speed_expires:
             self.dl_speed.set("下载速度  0 B/s")
@@ -882,7 +992,22 @@ class Hall:
         self.timer = self.root.after(60, self._drain)
 
     def _finish(self, key, ok, result):
-        if key == "probe":
+        if key == "pool":
+            if ok:
+                epoch, result = result
+                if epoch != self._pool_epoch:
+                    return
+            statuses, reason = result if ok else ({}, "查询失败")
+            active = self.listing.sharing_digest
+            if active:
+                statuses.pop(active, None)
+                if active in self.listing.pool_status:
+                    statuses[active] = self.listing.pool_status[active]
+            self.listing.pool_reason = reason
+            self.listing.pool_status = statuses
+            self._render_pool_status()
+            self.listing.paint()
+        elif key == "probe":
             self.gpu = result if ok else None
             self.hardware.set(
                 self.gpu.name
@@ -898,6 +1023,7 @@ class Hall:
                 for path in self.pending_scan:
                     self.catalog.forget(path)
                 self._filter()
+                self.refresh_pool_soon()
                 self.scan_message.set(f"已跳过 {result} 个无效文件" if result else "")
             else:
                 self.scan_message.set("扫描失败，可手动加载文件")

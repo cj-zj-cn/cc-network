@@ -16,6 +16,7 @@ from urllib.request import ProxyHandler, build_opener
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
+from .directory_sync import read_peers
 from .peer_helper import Helper, assist, mapped_address
 from .peer_identity import _dpapi
 from .peer_wire import scope
@@ -98,7 +99,7 @@ def export(helper: Helper, path: Path) -> None:
         Path(temp.name).unlink(missing_ok=True)
 
 
-async def _run_cli(bind: str, public_ipv4: str, output: Path, *, allow_relay: bool) -> None:
+async def _run_cli(bind: str, public_ipv4: str, output: Path, *, allow_relay: bool, peers=()) -> None:
     stop = asyncio.Event()
     loop = asyncio.get_running_loop()
     signals = (signal.SIGINT, signal.SIGTERM) if os.name != "nt" else ()
@@ -107,6 +108,8 @@ async def _run_cli(bind: str, public_ipv4: str, output: Path, *, allow_relay: bo
     try:
         helper = await serve(bind, public_ipv4, allow_relay=allow_relay)
         try:
+            if peers:
+                helper.federation.configured = peers
             export(helper, output)
             (ip, port), _ = helper.seed
             mode = "discovery and encrypted relay" if allow_relay else "discovery only"
@@ -152,6 +155,7 @@ def main(argv: list[str] | None = None) -> int:
         default=Path("cc-nodes.json"),
         help="Windows seed manifest path",
     )
+    parser.add_argument("--peer-manifest", type=Path, help="Pinned volunteer directories in seed manifest format")
     parser.add_argument("--no-relay", action="store_true", help="run discovery only")
     args = parser.parse_args(argv)
     bind = str(args.bind)
@@ -166,7 +170,8 @@ def main(argv: list[str] | None = None) -> int:
     except ValueError as exc:
         parser.error(str(exc))
     try:
-        asyncio.run(_run_cli(bind, public_ipv4, args.output, allow_relay=not args.no_relay))
+        options = {"peers": read_peers(args.peer_manifest)} if args.peer_manifest else {}
+        asyncio.run(_run_cli(bind, public_ipv4, args.output, allow_relay=not args.no_relay, **options))
     except KeyboardInterrupt:
         return 0
     except (OSError, ValueError) as exc:
