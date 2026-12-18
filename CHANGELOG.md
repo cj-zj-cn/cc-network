@@ -4,6 +4,12 @@ All notable changes to mycellm are documented here. Format roughly follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project
 uses semantic-ish versioning (0.x.y while pre-1.0).
 
+## [CC Network Windows v0.1.1-windows.1](https://github.com/cj-zj-cn/cc-network/releases/tag/v0.1.1-windows.1) — 2026-12-18
+
+- 修复两台电脑开启发现和助连后可能各自只看到自己的问题。等待中的客户端可以从本机目录自动转到经验证的公共目录。
+- 支持查看同一模型池的在线设备、显存预算和可承担层数。已开始的联合推理不会因重选目录而中断。
+- 提供 GitHub Actions 构建的 Windows x64 便携包和 SHA-256 校验文件。参见 [Windows 操作手册](WINDOWS.md)。
+
 ## [0.8.0] — unreleased
 
 **The adaptive inference fabric.** A request stops being "pick a node and send
