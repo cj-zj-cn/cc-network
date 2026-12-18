@@ -4,6 +4,7 @@ import gc
 import sys
 from threading import Event
 import time
+from dataclasses import replace
 
 import pytest
 
@@ -94,8 +95,67 @@ def test_catalog_explains_lookup_failures_and_real_zero(app):
     app._finish("pool", True, (app._pool_epoch, ({digest: (0, 0, 0, 0)}, "")))
     assert "在线 0" in app.pool_info["text"]
     app.search.set("32B")
-    assert "校验" in app.pool_info["text"]
-    assert "暂不可查" not in app.pool_info["text"]
+    assert "查询" in app.pool_info["text"]
+
+
+def test_startup_shows_catalog_pool_before_local_scan(tk_root, tmp_path, monkeypatch):
+    import tkinter as tk
+
+    monkeypatch.setenv("CC_PROFILE_DIR", str(tmp_path / "profile"))
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+    scanning = Event()
+
+    def scan(directory, files, emit, stop):
+        scanning.set()
+        stop.wait(10)
+        return 0
+
+    async def probe(directory):
+        return None
+
+    calls = []
+    catalog = hall_ui.Catalog()
+    leader = next(item for item in catalog.items if item.scale == "32B")
+
+    async def query(digests, seed):
+        calls.append(digests)
+        return {digest: (12, 2, 64, 64) if digest == leader.digest else (0, 0, 0, 0)
+                for digest in digests}, ""
+
+    monkeypatch.setattr(hall_ui, "_scan", scan)
+    monkeypatch.setattr(hall_ui.runtime, "probe", probe)
+    monkeypatch.setattr(hall_ui.public_pool, "browse_hall", query)
+    new_entry = replace(leader.listing, title="Test Online Model", version="Test Release 1",
+                        sha256="a" * 64, scale="30B")
+    extra = tuple(replace(catalog.items[0].listing, sha256=f"{index:064x}") for index in range(64))
+    online = (*(item.listing for item in catalog.items if item is not leader),
+              *extra, new_entry, leader.listing)
+
+    async def refresh_catalog(cache):
+        return online
+
+    monkeypatch.setattr(hall_ui.hall_catalog, "refresh_online", refresh_catalog)
+    root = tk.Toplevel(tk_root)
+    root.withdraw()
+    app = hall_ui.Hall(root)
+    try:
+        wait(app, lambda: new_entry.sha256 in app.listing.pool_status)
+        assert scanning.is_set() and "scan" in app.running
+        assert {digest for batch in calls for digest in batch} == {entry.sha256 for entry in online}
+        assert all(len(batch) <= 64 for batch in calls)
+        assert app.listing.rows[0].digest == leader.digest
+        assert not any(item.model for item in app.listing.rows)
+        app.select(app.listing.rows[0])
+        assert "在线 12 · 可用路径 2" in app.pool_info["text"]
+        app.search.set("test release q4_k_m ollama")
+        assert [item.title for item in app.rows()] == [new_entry.title]
+        assert new_entry.version in app.file_info["text"] and "Ollama" in app.file_info["text"]
+        opened = []
+        monkeypatch.setattr(hall_ui.webbrowser, "open", opened.append)
+        app.source_button.invoke()
+        assert opened == [new_entry.url]
+    finally:
+        app.close()
 
 
 def test_startup_scan_queries_new_file_and_ignores_late_results(app, tmp_path, monkeypatch):
@@ -108,13 +168,54 @@ def test_startup_scan_queries_new_file_and_ignores_late_results(app, tmp_path, m
 
     monkeypatch.setattr(hall_ui.public_pool, "browse_hall", query)
     app._pool_refresh = time.monotonic() + 60
-    epoch = app._pool_epoch
     app.events.put(("scan", "found", (model, "")))
     app.events.put(("scan", "done", 0))
     wait(app, lambda: model.digest in app.listing.pool_status)
     assert model.digest in calls[-1]
+    epoch = app._pool_epoch
+    app.refresh_pool_soon()
     app._finish("pool", True, (epoch, ({}, "目录未响应")))
     assert app.listing.pool_status[model.digest][0] == 1
+
+
+def test_double_click_node_headings_sorts_and_survives_refresh(app):
+    app.root.deiconify()
+    nodes = app.nodes
+    nodes.pack(side="bottom", fill="x", before=app.listing)
+    gib = 1 << 30
+    small = ("small", "192.0.2.2", 99, "A", 3 * gib, 2, 48)
+    large = ("large", "192.0.2.10", 100, "B", 12 * gib, 12, 48)
+    unknown = ("unknown", "未公开", 0, "", 0, 0, 48)
+    nodes.render("模型", "", (small, unknown, large))
+    app.root.update()
+    table = nodes.table
+
+    def visible():
+        return [table.item(row, "values")[0] for row in table.get_children()]
+
+    def double_click(column, timestamp):
+        app.root.update()
+        columns = table["columns"]
+        x = 10 + sum(table.column(key, "width") for key in columns[:column])
+        assert table.identify_region(x, 8) == "heading"
+        assert table.identify_column(x) == f"#{column + 1}"
+        for t in (timestamp, timestamp + 50):
+            table.event_generate("<ButtonPress-1>", x=x, y=8, time=t)
+            table.event_generate("<ButtonRelease-1>", x=x, y=8, time=t + 1)
+        assert nodes._sort_column == column
+
+    double_click(4, 1000)
+    assert visible() == ["large", "small", "unknown"]
+    double_click(4, 2000)
+    assert visible() == ["small", "large", "unknown"]
+    nodes.render("模型", "", (large, small, unknown))
+    assert visible() == ["small", "large", "unknown"]
+    double_click(5, 3000)
+    assert visible() == ["large", "small", "unknown"]
+    double_click(1, 4000)
+    assert visible() == ["small", "large", "unknown"]
+    double_click(1, 5000)
+    assert visible() == ["large", "small", "unknown"]
 
 
 def test_download_requires_click_and_inspection_before_ready(app, monkeypatch, tmp_path):

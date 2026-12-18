@@ -4,6 +4,12 @@ All notable changes to mycellm are documented here. Format roughly follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project
 uses semantic-ish versioning (0.x.y while pre-1.0).
 
+## [CC Network Windows v0.1.1-windows.2](https://github.com/cj-zj-cn/cc-network/releases/tag/v0.1.1-windows.2) — 2026-12-18
+
+- 启动时自动刷新在线模型目录，离线时使用上次有效目录或内置目录。支持按名称、版本、量化及下载来源搜索。
+- 在校验本机模型前显示共享节点数和可用路径数，优先展示在线节点最多的模型。
+- 在线节点表的 IP、端口、GPU、显存预算和可承担层数支持双击排序。
+
 ## [CC Network Windows v0.1.1-windows.1](https://github.com/cj-zj-cn/cc-network/releases/tag/v0.1.1-windows.1) — 2026-12-18
 
 - 修复两台电脑开启发现和助连后可能各自只看到自己的问题。等待中的客户端可以从本机目录自动转到经验证的公共目录。

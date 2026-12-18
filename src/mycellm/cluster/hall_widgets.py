@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from ipaddress import ip_address
 import math
 import tkinter as tk
 from tkinter import font, ttk
@@ -134,11 +135,9 @@ def artwork(c, item):
         c.create_line(*line, fill="#31656a")
         previous = line
     c.create_text(18, 19, text="所选模型", anchor="w", fill="#94cfc4", font=(FONT, -12))
-    title = "Qwen2.5  " + item.scale if item.scale else item.title
     face = (LATIN, -23, "bold")
-    c.create_text(17, 48, text=trim(c, title, face, w - 58), anchor="w", fill=WHITE, font=face)
-    info = item.model.quantization if item.model else ("Q4_K_M" if item.automatic else "GGUF")
-    detail = [info]
+    c.create_text(17, 48, text=trim(c, item.title, face, w - 58), anchor="w", fill=WHITE, font=face)
+    detail = [item.quantization]
     if item.size:
         detail.append(f"{item.size / (1 << 30):.2f} GiB")
     if item.model or item.automatic:
@@ -226,13 +225,14 @@ class ModelList(tk.Frame):
             return self.sharing_reason or "正在加入…"
         return self.pool_reason or "等待查询"
 
-    def update_rows(self, rows, active, empty_text):
+    def update_rows(self, rows, active, empty_text, *, reveal=True):
+        selection_changed = active is not self.active
         if rows != self.rows:
             self.offset = 0
         self.rows = rows
         self.active = active
         self.empty_text = empty_text
-        if active in rows:
+        if reveal and selection_changed and active in rows:
             idx = rows.index(active)
             self.offset = min(idx, max(self.offset, idx + 1 - self._count()))
         self.paint()
@@ -279,7 +279,7 @@ class ModelList(tk.Frame):
             c.create_line(0, top, w, top, fill=LINE)
             if selected:
                 c.create_rectangle(0, top, 4, top + self.HEIGHT, fill=TEAL, outline="")
-            layers(c, 37, top + 37, TONES[entry.scale], 20)
+            layers(c, 37, top + 37, TONES.get(entry.scale, TONES[""]), 20)
             title = (LATIN, -17, "bold")
             limit = network_x - 112
             c.create_text(
@@ -290,16 +290,11 @@ class ModelList(tk.Frame):
                 font=title,
                 fill=INK,
             )
-            detail = entry.filename
-            if entry.model and not entry.automatic:
-                detail = f"{entry.model.quantization}   ·   {entry.size / (1 << 30):.2f} GiB   ·   {entry.model.layers} 层"
-            elif not entry.automatic:
-                detail = "GGUF   ·   Qwen 官方模型库"
             c.create_text(
                 73,
                 top + 50,
                 anchor="w",
-                text=trim(c, detail, (FONT, -12), limit),
+                text=trim(c, entry.release_info, (FONT, -12), limit),
                 font=(FONT, -12),
                 fill=MUTED,
             )
@@ -369,7 +364,28 @@ class NodeList(tk.Frame):
                 horizontal.grid_remove()
 
         table.configure(yscrollcommand=scroll.set, xscrollcommand=xscroll)
+        table.bind("<Double-Button-1>", self._sort_heading)
         self._rows = ()
+        self._sort_column = None
+        self._descending = False
+
+    def _sort_heading(self, event):
+        table = self.table
+        if table.identify_region(event.x, event.y) != "heading":
+            return
+        index = int(table.identify_column(event.x)[1:]) - 1
+        previous = self._sort_column
+        if previous is not None:
+            key = table["columns"][previous]
+            table.heading(key, text=key)
+        self._descending = not self._descending if previous == index else index in (2, 4, 5)
+        self._sort_column = index
+        key = table["columns"][index]
+        arrow = "▼" if self._descending else "▲"
+        table.heading(key, text=f"{key} {arrow}")
+        self._paint()
+        table.yview_moveto(0)
+        return "break"
 
     def render(self, title, note, rows):
         self.model.configure(text=title)
@@ -377,10 +393,41 @@ class NodeList(tk.Frame):
         if self._rows == rows:
             return
         self._rows = rows
+        self._paint()
+
+    @staticmethod
+    def _sort_value(row, index):
+        value = row[index]
+        if index == 1:
+            try:
+                address = ip_address(value)
+            except ValueError:
+                return None
+            return address.version, int(address)
+        if index in (0, 3):
+            return value.casefold() if value else None
+        if index == 5:
+            return value
+        return value or None
+
+    def _paint(self):
+        rows = self._rows
+        if self._sort_column is not None:
+            known, missing = [], []
+            for row in rows:
+                value = self._sort_value(row, self._sort_column)
+                if value is None:
+                    missing.append(row)
+                else:
+                    known.append((value, row))
+            known.sort(key=lambda entry: entry[0], reverse=self._descending)
+            rows = [row for _, row in known] + missing
         table = self.table
         old = table.get_children()
-        for idx, row in enumerate(rows):
-            tags = ("self",) if row[0] == "本机" else ()
+        for idx, (name, ip, port, gpu, budget, capacity, layers) in enumerate(rows):
+            tags = ("self",) if name == "本机" else ()
+            row = (name, ip, port or "—", gpu or "未上报",
+                   f"{budget / (1 << 30):.2f} GiB" if budget else "—", f"{capacity}/{layers} 层")
             if idx < len(old):
                 table.item(old[idx], values=row, tags=tags)
             else:

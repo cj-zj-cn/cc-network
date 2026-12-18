@@ -12,7 +12,7 @@ import tkinter as tk
 from tkinter import filedialog, ttk
 import webbrowser
 
-from . import desktop_settings, hall_download, hall_local, public_pool, runtime
+from . import desktop_settings, hall_catalog, hall_download, hall_local, public_pool, runtime
 from .hall_catalog import Catalog, Preferences
 from .hall_share import SharePanel
 from .hall_widgets import (
@@ -88,7 +88,11 @@ class Hall:
         self.prefs = Preferences.load(self.profile)
         self.directory = self.prefs.directory or hall_local.model_dir()
         self.catalog = Catalog()
-        self.selected = self.catalog.first
+        self.catalog_cache = self.profile.with_name("models-v1.json")
+        cached = hall_catalog.load_cached(self.catalog_cache)
+        if cached:
+            self.catalog.apply_online(cached)
+        self.selected = self.catalog.items[0]
         self.gpu = None
         self.page = self.last_list = "global"
         self.importing = self.downloading = self.chat_enabled = False
@@ -105,6 +109,7 @@ class Hall:
         self.status = tk.StringVar(root, "浏览模型无需下载文件，也不会占用显卡。")
         self.hardware = tk.StringVar(root, "正在检测显卡…" if start else "未检测显卡")
         self.scan_message = tk.StringVar(root)
+        self.catalog_message = tk.StringVar(root, "已加载上次目录" if cached else "已加载内置目录")
         self.source = tk.StringVar(root, AUTO)
         self.folder = tk.StringVar(root, str(self.directory))
         self.dl_status = tk.StringVar(root, "等待开始")
@@ -134,6 +139,7 @@ class Hall:
         self.navigate("global")
         self.timer = root.after(60, self._drain)
         if start:
+            self.refresh_catalog()
             self.refresh()
 
     def _header(self):
@@ -185,11 +191,13 @@ class Hall:
     def _directory_view(self):
         self.list_page = area = box(self.content, PAPER)
         head = box(area, PAPER)
-        head.pack(fill="x", pady=(1, 16))
+        head.pack(fill="x", pady=(1, 5))
         self.heading = label(head, "模型大厅", 24, INK, True)
         self.heading.pack(side="left")
         self.import_btn = action(head, "＋  加载本地模型", self.choose_file, "teal", pady=6)
         self.import_btn.pack(side="right")
+        self.catalog_btn = action(head, "刷新目录", self.refresh_catalog, "plain", padx=4, pady=6)
+        self.catalog_btn.pack(side="right", padx=(4, 8))
         search = tk.Frame(head, bg=WHITE, highlightthickness=1, highlightbackground=LINE)
         search.pack(side="right", padx=(8, 12), fill="y")
         glass = canvas(search, width=32, height=32)
@@ -215,6 +223,7 @@ class Hall:
         entry.bind("<FocusOut>", lambda _: self._placeholder())
         entry.bind("<Escape>", lambda _: self.search.set(""))
         entry.bind("<Return>", lambda _: self.use() if self.rows() else None)
+        label(area, self.catalog_message, 12, MUTED).pack(anchor="w", pady=(0, 7))
         footer = box(area, PAPER)
         footer.pack(side="bottom", fill="x", pady=(10, 0))
         self.list_hint = label(footer, "双击模型查看使用方式", 12, MUTED)
@@ -245,7 +254,7 @@ class Hall:
         self.cover.bind("<Configure>", lambda _: artwork(self.cover, self.selected))
         info = box(area, WHITE, padx=17, pady=8)
         info.pack(fill="x")
-        self.file_info = label(info, "", 13, INK, width=1)
+        self.file_info = label(info, "", 13, INK, width=1, wraplength=305)
         self.file_info.pack(fill="x")
         self.pool_info = label(info, "", 12, MUTED, width=1)
         self.pool_info.pack(fill="x", pady=(3, 0))
@@ -672,7 +681,9 @@ class Hall:
             line.configure(bg=MINT if active else NAVY)
 
     def rows(self):
-        return self.catalog.visible(self.search.get(), local=self.last_list == "local")
+        visible = self.catalog.visible(self.search.get(), local=self.last_list == "local")
+        statuses = self.listing.pool_status
+        return sorted(visible, key=lambda item: -statuses.get(item.digest, (-1,))[0])
 
     def _filter(self, *_):
         self._placeholder()
@@ -687,7 +698,7 @@ class Hall:
         else:
             self.listing.pool_status[digest] = value
         self._render_pool_status()
-        self.listing.paint()
+        self.listing.update_rows(self.rows(), self.selected, self.listing.empty_text, reveal=False)
         self.show_nodes()
 
     def show_nodes(self):
@@ -701,9 +712,9 @@ class Hall:
         if not self.nodes.winfo_manager():
             self.nodes.pack(side="bottom", fill="x", pady=(10, 0), before=self.listing)
         self.list_hint.configure(
-            text="IP 和端口来自上次登记，直连时可能不同 · 算力按预算估算"
+            text="双击表头排序 · IP 和端口来自上次登记，直连时可能不同 · 算力按预算估算"
             if share.pool_mode == "direct"
-            else "IP 和端口来自登记连接 · 算力按共享预算估算"
+            else "双击表头排序 · IP 和端口来自登记连接 · 算力按共享预算估算"
         )
         status = self.listing.pool_status.get(share.model.digest)
         pending = not share.pool_seed and share.pool_mode != "direct"
@@ -716,16 +727,15 @@ class Hall:
             for node in members:
                 rows.append((
                     "本机" if node.pin == share.own_pin else node.pin.hex()[:7],
-                    node.ip or "未公开", node.port or "—", node.gpu or "未上报",
-                    size(node.budget_bytes) if node.budget_bytes else "—",
-                    f"{node.capacity}/{node.layers} 层",
+                    node.ip or "未公开", node.port, node.gpu, node.budget_bytes,
+                    node.capacity, node.layers,
                 ))
         elif share.hardware:
             capacity, (name, budget) = share.hardware
             if share.own_pin:
                 note = "旧版目录仅提供汇总"
-            rows.append(("本机", "待登记" if pending else "—", "—", name, size(budget),
-                         f"{capacity}/{share.model.layers} 层"))
+            rows.append(("本机", "待登记" if pending else "—", 0, name, budget,
+                         capacity, share.model.layers))
         if share.pool_mode:
             note = f"{share.mode_note.get()} · {note}"
         self.nodes.render(share.item.title, note, tuple(rows))
@@ -762,7 +772,7 @@ class Hall:
             return
         self.side.grid()
         artwork(self.cover, item)
-        self.file_info.configure(text=item.filename)
+        self.file_info.configure(text=item.release_info)
         digest = item.digest
         self.sha.configure(
             text=f"SHA-256    {digest[:10]}…{digest[-8:]}"
@@ -775,7 +785,7 @@ class Hall:
             state="disabled" if self.page == "use" or (self.share.job and self.page == "share") else "normal",
         )
         self.source_button.configure(
-            text="打开目录" if item.model else "下载模型" if item.automatic else "查看来源",
+            text="打开目录" if item.model else "下载模型" if item.automatic else "打开下载来源",
             state="disabled"
             if self.share.job or (self.page == "downloads" and not item.model)
             else "normal",
@@ -890,6 +900,12 @@ class Hall:
                 "probe", lambda emit: asyncio.run(runtime.probe(desktop_settings.runtime_dir()))
             )
 
+    def refresh_catalog(self):
+        if "catalog" not in self.running:
+            self.catalog_message.set("正在更新模型目录…")
+            self.catalog_btn.configure(state="disabled")
+            self._run("catalog", lambda emit: asyncio.run(hall_catalog.refresh_online(self.catalog_cache)))
+
     def refresh(self):
         self.probe()
         if "scan" not in self.running:
@@ -926,24 +942,32 @@ class Hall:
         self.running.add(key)
         threading.Thread(target=worker, daemon=True).start()
 
-    def refresh_pool_soon(self):
+    def refresh_pool_soon(self, *, invalidate=True):
         if self._pool_refresh != float("inf"):
             self._pool_refresh = 0
-            self._pool_epoch += 1
+            if invalidate:
+                self._pool_epoch += 1
 
     def _browse_pool(self):
         self._pool_refresh = monotonic() + 15
         active = self.listing.sharing_digest
         digests = tuple(dict.fromkeys(
-            item.digest for item in [self.selected, *self.rows()] if item.digest and item.digest != active
-        ))[:64]
+            item.digest for item in [self.selected, *self.catalog.items]
+            if item.digest and item.digest != active
+        ))[:hall_catalog.MAX_MODELS + 64]
         seed = self.share.pool_seed or self.share.seed
         epoch = self._pool_epoch
 
-        def lookup(emit):
-            return epoch, asyncio.run(public_pool.browse_hall(digests, seed))
+        async def lookup():
+            batches = [digests[i:i + 64] for i in range(0, len(digests), 64)]
+            reports = await asyncio.gather(*(public_pool.browse_hall(batch, seed) for batch in batches))
+            statuses = {}
+            for snapshot, _ in reports:
+                statuses.update(snapshot)
+            reason = next((error for _, error in reports if error), "")
+            return epoch, (statuses, reason)
 
-        self._run("pool", lookup)
+        self._run("pool", lambda emit: asyncio.run(lookup()))
 
     def _drain(self):
         while True:
@@ -992,7 +1016,18 @@ class Hall:
         self.timer = self.root.after(60, self._drain)
 
     def _finish(self, key, ok, result):
-        if key == "pool":
+        if key == "catalog":
+            self.catalog_btn.configure(state="normal")
+            if ok:
+                self.catalog.apply_online(result)
+                if self.page != "downloads" and self.selected not in self.catalog.items:
+                    self.selected = self.catalog.items[0]
+                self.catalog_message.set("在线模型目录已更新")
+                self._filter()
+                self.refresh_pool_soon(invalidate=False)
+            else:
+                self.catalog_message.set("在线目录更新失败，已保留可用目录")
+        elif key == "pool":
             if ok:
                 epoch, result = result
                 if epoch != self._pool_epoch:
@@ -1006,7 +1041,7 @@ class Hall:
             self.listing.pool_reason = reason
             self.listing.pool_status = statuses
             self._render_pool_status()
-            self.listing.paint()
+            self.listing.update_rows(self.rows(), self.selected, self.listing.empty_text, reveal=False)
         elif key == "probe":
             self.gpu = result if ok else None
             self.hardware.set(
@@ -1023,7 +1058,7 @@ class Hall:
                 for path in self.pending_scan:
                     self.catalog.forget(path)
                 self._filter()
-                self.refresh_pool_soon()
+                self.refresh_pool_soon(invalidate=False)
                 self.scan_message.set(f"已跳过 {result} 个无效文件" if result else "")
             else:
                 self.scan_message.set("扫描失败，可手动加载文件")
@@ -1041,6 +1076,7 @@ class Hall:
                     self._filter()
                 self.prefs.remember(result.path)
                 self._save("已加载本机模型并校验 SHA-256。")
+                self.refresh_pool_soon(invalidate=False)
             else:
                 self.status.set(f"加载失败，{result}")
                 self._download_state()

@@ -2,11 +2,16 @@
 
 from __future__ import annotations
 
+import asyncio
 from dataclasses import dataclass, field
 import json
 import os
 from pathlib import Path
+import re
 import tempfile
+from urllib.parse import urlsplit
+
+import httpx
 
 from . import hall_download
 from .desktop_settings import check_drive
@@ -14,29 +19,143 @@ from .gguf import Model
 
 # Reference Ollama file exercised by our real multi-worker GPU tests.
 _QWEN_3B = "5ee4f07cdb9beadbbb293e85803c569b01bd37ed059d2715faa7bb405f31caa6"
+_BUILTIN = Path(__file__).with_name("models-v1.json")
+_URL = (
+    "https://raw.githubusercontent.com/cj-zj-cn/cc-network/refs/heads/"
+    "codex/windows-cc-v01/src/mycellm/cluster/models-v1.json"
+)
+MAX_MODELS = 256
+_MAX_BYTES = 256 << 10
+
+
+@dataclass(frozen=True)
+class Listing:
+    title: str
+    version: str
+    scale: str
+    quantization: str
+    sha256: str
+    filename: str
+    source: str
+    url: str
+
+
+def parse_manifest(data: bytes) -> tuple[Listing, ...]:
+    if len(data) > _MAX_BYTES:
+        raise ValueError("模型目录超出大小限制")
+    doc = json.loads(data)
+    if not isinstance(doc, dict) or type(doc.get("version")) is not int or doc["version"] != 1:
+        raise ValueError("模型目录版本不受支持")
+    rows = doc.get("models")
+    if not isinstance(rows, list) or not 1 <= len(rows) <= MAX_MODELS:
+        raise ValueError("模型目录条目数无效")
+    limits = dict(title=100, version=60, scale=16, quantization=24, sha256=64,
+                  filename=160, source=60, url=512)
+    listings, seen = [], set()
+    for row in rows:
+        if not isinstance(row, dict):
+            raise ValueError("模型目录条目无效")
+        fields = {}
+        for key, limit in limits.items():
+            value = row.get(key, "" if key == "scale" else None)
+            if (not isinstance(value, str) or len(value) > limit or value != value.strip()
+                    or (not value and key != "scale") or (value and not value.isprintable())):
+                raise ValueError(f"模型目录字段无效（{key}）")
+            fields[key] = value
+        entry = Listing(**fields)
+        if (not re.fullmatch(r"[0-9a-f]{64}", entry.sha256) or entry.sha256 in seen
+                or not entry.filename.lower().endswith(".gguf")
+                or any(char in entry.filename for char in '/\\:')):
+            raise ValueError("模型目录中的文件标识无效或重复")
+        url = urlsplit(entry.url)
+        if (url.scheme != "https" or not url.hostname
+                or not re.fullmatch(r"[a-z0-9.-]+\.[a-z]+", url.hostname)
+                or url.username is not None or url.port not in (None, 443)
+                or "\\" in entry.url or any(char.isspace() for char in entry.url)):
+            raise ValueError("模型目录下载来源须为 HTTPS 网站")
+        seen.add(entry.sha256)
+        listings.append(entry)
+    return tuple(listings)
+
+
+def load_cached(path: Path) -> tuple[Listing, ...]:
+    try:
+        with path.open("rb") as stream:
+            return parse_manifest(stream.read(_MAX_BYTES + 1))
+    except (OSError, ValueError, RecursionError):
+        return ()
+
+
+def _save(path: Path, data: bytes):
+    path.parent.mkdir(exist_ok=True, parents=True)
+    stream = tempfile.NamedTemporaryFile(dir=path.parent, delete=False, mode="wb")
+    temp = Path(stream.name)
+    try:
+        with stream:
+            stream.write(data)
+        os.replace(temp, path)
+    finally:
+        temp.unlink(missing_ok=True)
+
+
+async def refresh_online(cache: Path) -> tuple[Listing, ...]:
+    try:
+        headers = {"Accept-Encoding": "identity", "Cache-Control": "no-cache"}
+        async with asyncio.timeout(10), httpx.AsyncClient(
+            trust_env=False, timeout=6, follow_redirects=False
+        ) as client:
+            async with client.stream("GET", _URL, headers=headers) as response:
+                response.raise_for_status()
+                if (response.headers.get("content-encoding", "identity") != "identity"
+                        or int(response.headers.get("content-length", "0")) > _MAX_BYTES):
+                    raise ValueError("模型目录响应无效")
+                data = bytearray()
+                async for chunk in response.aiter_bytes():
+                    if len(data) + len(chunk) > _MAX_BYTES:
+                        raise ValueError("模型目录超出大小限制")
+                    data.extend(chunk)
+        entries = parse_manifest(data)
+    except (OSError, httpx.HTTPError, RecursionError):
+        raise ValueError("暂时无法连接模型目录") from None
+    try:
+        _save(cache, data)
+    except OSError:
+        pass  # The live catalog is still usable in a read-only profile.
+    return entries
 
 
 @dataclass(eq=False)
 class Item:
-    title: str
-    scale: str
-    digest: str = ""
+    digest: str
+    listing: Listing | None = None
     model: Model | None = None
     tag: str = ""
 
     @property
+    def title(self):
+        return self.listing.title if self.listing else self.model.name
+
+    @property
+    def scale(self):
+        return self.listing.scale if self.listing else ""
+
+    @property
     def filename(self):
-        if self.model and not self.scale:
-            return self.model.path.name if not self.tag else self.tag
-        if self.scale == "14B":
-            return hall_download.MODEL_NAME
-        return self.title + "-GGUF"
+        return self.listing.filename if self.listing else self.tag or self.model.path.name
 
     @property
     def url(self):
-        if self.scale:
-            return f"https://huggingface.co/Qwen/Qwen2.5-{self.scale}-Instruct-GGUF/tree/main"
-        return ""
+        return self.listing.url if self.listing else ""
+
+    @property
+    def quantization(self):
+        return self.model.quantization if self.model else self.listing.quantization
+
+    @property
+    def release_info(self):
+        if self.listing:
+            return f"{self.listing.version}   ·   {self.quantization}   ·   {self.listing.source}"
+        return f"{self.quantization}   ·   本地 GGUF"
 
     @property
     def automatic(self):
@@ -53,12 +172,32 @@ class Item:
 
 class Catalog:
     def __init__(self):
-        pinned = {"14B": hall_download.MODEL_SHA256, "3B": _QWEN_3B}
+        self.items = [Item(entry.sha256, entry) for entry in parse_manifest(_BUILTIN.read_bytes())]
+        self.first = next((item for item in self.items if item.automatic), None)
+        if self.first is None:
+            self.first = Item(hall_download.MODEL_SHA256, Listing(
+                "Qwen2.5-14B-Instruct", "2.5 · 14B Instruct", "14B", "Q4_K_M",
+                hall_download.MODEL_SHA256, hall_download.MODEL_NAME,
+                " / ".join(hall_download.SOURCES),
+                hall_download.SOURCES["Hugging Face"].replace("/resolve/main", "/tree/main"),
+            ))
+        self._published = {item.digest for item in self.items}
+
+    def apply_online(self, entries):
+        existing = {item.digest: item for item in [*self.items, self.first]}
+        online = {entry.sha256: entry for entry in entries}
+        self._published = set(online)
         self.items = [
-            Item(f"Qwen2.5-{scale}-Instruct", scale, pinned.get(scale, ""))
-            for scale in ("14B", "3B", "7B", "32B", "72B")
+            existing.get(digest) or Item(digest, entry)
+            for digest, entry in online.items()
         ]
-        self.first = self.items[0]
+        for item in self.items:
+            item.listing = online[item.digest]
+        for digest, item in existing.items():
+            if digest not in online and item.model:
+                if not item.automatic:
+                    item.listing = None
+                self.items.append(item)
 
     def visible(self, query="", local=False):
         terms = query.casefold().split()
@@ -66,7 +205,7 @@ class Catalog:
         for item in self.items:
             if local and not item.model:
                 continue
-            text = f"{item.title} {item.filename} {item.tag} {item.digest}"
+            text = f"{item.title} {item.filename} {item.release_info} {item.tag} {item.digest} {item.url}"
             if item.model:
                 text += f" {item.model.quantization} {item.model.path.name}"
             if all(term in text.casefold() for term in terms):
@@ -76,9 +215,9 @@ class Catalog:
     def forget(self, path):
         for item in self.items.copy():
             if item.model and item.model.path == path:
-                if item.scale:
+                if item.digest in self._published or item.automatic:
                     item.model, item.tag = None, ""
-                else:
+                if item.digest not in self._published:
                     self.items.remove(item)
 
     def accept(self, model: Model, tag=""):
@@ -91,7 +230,7 @@ class Catalog:
                 self.forget(model.path)
         item = next((entry for entry in self.items if entry.digest == model.digest), None)
         if item is None:
-            item = Item(model.name, "", model.digest)
+            item = self.first if model.digest == self.first.digest else Item(model.digest)
             self.items.append(item)
         item.model, item.tag = model, tag or item.tag
         return item
@@ -140,16 +279,10 @@ class Preferences:
         self.files = [path] + [p for p in self.files if p != path][:31]
 
     def save(self, path):
-        path.parent.mkdir(exist_ok=True, parents=True)
         values = {
             "percent": self.percent,
             "upnp": self.upnp,
             "directory": str(self.directory or ""),
             "files": [str(p) for p in self.files],
         }
-        with tempfile.NamedTemporaryFile(dir=path.parent, delete=False, mode="w") as stream:
-            json.dump(values, stream)
-        try:
-            os.replace(stream.name, path)
-        finally:
-            Path(stream.name).unlink(missing_ok=True)
+        _save(path, json.dumps(values).encode("utf8"))

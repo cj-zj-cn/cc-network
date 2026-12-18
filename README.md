@@ -1,19 +1,19 @@
 # CC Network · Windows 模型大厅
 
-**[下载 Windows x64 便携包](https://github.com/cj-zj-cn/cc-network/releases/download/v0.1.1-windows.1/CC-Network-Windows-x64.zip)** · [SHA-256](https://github.com/cj-zj-cn/cc-network/releases/download/v0.1.1-windows.1/CC-Network-Windows-x64.zip.sha256) · [发布说明](https://github.com/cj-zj-cn/cc-network/releases/tag/v0.1.1-windows.1) · [操作手册](WINDOWS.md) · [14B 模型校验](#准备-14b-模型)
+**[下载 Windows x64 便携包](https://github.com/cj-zj-cn/cc-network/releases/download/v0.1.1-windows.2/CC-Network-Windows-x64.zip)** · [SHA-256](https://github.com/cj-zj-cn/cc-network/releases/download/v0.1.1-windows.2/CC-Network-Windows-x64.zip.sha256) · [发布说明](https://github.com/cj-zj-cn/cc-network/releases/tag/v0.1.1-windows.2) · [操作手册](WINDOWS.md) · [14B 模型校验](#准备-14b-模型)
 
 CC Network 让多台 Windows 电脑分担同一个模型的计算。每台电脑保留完整的 GGUF，只把分配到的层加载到显卡。打开大厅可以查看模型和在线算力汇总。点 **开始共享** 后，客户端才会登记本机算力。
 
-> **v0.1.1-windows.1 · P2P 自动汇合测试版**
-> 修复了勾选「共享时提供发现和助连」时，多台电脑可能各自只看到自己的问题。客户端在等待期间会继续寻找同一模型的伙伴，优先在已验证、已有伙伴的公共入口汇合。正在运行的推理不会因切换目录而中断。请更新参与计算的 Windows 客户端，现有 Docker 发现节点无需为此升级。
+> **v0.1.1-windows.2 · 在线模型目录测试版**
+> 启动大厅会自动更新模型目录并查询共享算力。可以按名称、版本、量化和来源搜索，在线节点最多的模型排在前面。在线节点表支持双击表头排序。升级一次后，后续新增模型只需发布[目录清单](src/mycellm/cluster/models-v1.json)。
 
 ![Windows 模型大厅中的模型列表和本机显存预算](docs/screenshots/windows-model-hall.png)
 
 ## 第一次使用
 
-1. 从 [Releases](https://github.com/cj-zj-cn/cc-network/releases/tag/v0.1.1-windows.1) 下载 `CC-Network-Windows-x64.zip` 和同名的 `.sha256` 文件，按[校验步骤](WINDOWS.md#下载与启动)核对后再解压。ZIP 是 GitHub Actions 构建的便携客户端，模型需要另行下载或加载。
+1. 从 [Releases](https://github.com/cj-zj-cn/cc-network/releases/tag/v0.1.1-windows.2) 下载 `CC-Network-Windows-x64.zip` 和同名的 `.sha256` 文件，按[校验步骤](WINDOWS.md#下载与启动)核对后再解压。ZIP 是 GitHub Actions 构建的便携客户端，模型需要另行下载或加载。
 2. 将 ZIP 完整解压到新文件夹，保留与 `CC-Network.exe` 同级的 `cc-nodes.json`、`runtime` 和 `split`。程序尚未签名。双击 `CC-Network.exe` 打开 **模型大厅**。
-3. 在 **全球模型** 搜索 `14B`，选中 Qwen2.5-14B-Instruct，点 **下载模型**。在 **下载管理** 确认保存目录，点 **开始下载**。其他规格可点 **查看来源**。已有完整的 Qwen2 文本模型 GGUF 时，直接在 **本机模型** 点 **加载本地模型**。
+3. 在 **全球模型** 搜索 `14B`，选中 Qwen2.5-14B-Instruct，点 **下载模型**。在 **下载管理** 确认保存目录，点 **开始下载**。其他规格可点 **打开下载来源**。已有完整的 Qwen2 文本模型 GGUF 时，直接在 **本机模型** 点 **加载本地模型**。
 4. 双击模型或选中后点 **使用模型**，查看连接状态。已识别的本机 Ollama 聊天模型可单独选择 **本机试聊**。下载 GGUF 不会自动将它安装到 Ollama。
 
 显存滑块默认取当前空闲显存的 **85%**，可在 **1%–100%** 之间调整。点 **开始共享** 会记住比例并授权参与这个模型的公共推理。程序在匹配和校验完成后加载分配给本机的层。

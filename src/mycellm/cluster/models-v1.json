@@ -1,0 +1,55 @@
+{
+  "version": 1,
+  "models": [
+    {
+      "title": "Qwen2.5-14B-Instruct",
+      "version": "2.5 · 14B Instruct",
+      "scale": "14B",
+      "quantization": "Q4_K_M",
+      "sha256": "f80eeedb22b52cfaca9e33551d07322e32ebb8a3fc4176c56c047034e6d9cd1a",
+      "filename": "Qwen2.5-14B-Instruct-Q4_K_M.gguf",
+      "source": "Hugging Face / ModelScope",
+      "url": "https://huggingface.co/Qwen/Qwen2.5-14B-Instruct-GGUF/tree/main"
+    },
+    {
+      "title": "Qwen2.5-3B-Instruct",
+      "version": "2.5 · 3B Instruct",
+      "scale": "3B",
+      "quantization": "Q4_K_M",
+      "sha256": "5ee4f07cdb9beadbbb293e85803c569b01bd37ed059d2715faa7bb405f31caa6",
+      "filename": "Qwen2.5-3B-Instruct-Q4_K_M.gguf",
+      "source": "Ollama",
+      "url": "https://ollama.com/library/qwen2.5:3b-instruct-q4_K_M"
+    },
+    {
+      "title": "Qwen2.5-7B-Instruct",
+      "version": "2.5 · 7B Instruct",
+      "scale": "7B",
+      "quantization": "Q4_K_M",
+      "sha256": "2bada8a7450677000f678be90653b85d364de7db25eb5ea54136ada5f3933730",
+      "filename": "Qwen2.5-7B-Instruct-Q4_K_M.gguf",
+      "source": "Ollama",
+      "url": "https://ollama.com/library/qwen2.5:7b-instruct-q4_K_M"
+    },
+    {
+      "title": "Qwen2.5-32B-Instruct",
+      "version": "2.5 · 32B Instruct",
+      "scale": "32B",
+      "quantization": "Q4_K_M",
+      "sha256": "eabc98a9bcbfce7fd70f3e07de599f8fda98120fefed5881934161ede8bd1a41",
+      "filename": "Qwen2.5-32B-Instruct-Q4_K_M.gguf",
+      "source": "Ollama",
+      "url": "https://ollama.com/library/qwen2.5:32b-instruct-q4_K_M"
+    },
+    {
+      "title": "Qwen2.5-72B-Instruct",
+      "version": "2.5 · 72B Instruct",
+      "scale": "72B",
+      "quantization": "Q4_K_M",
+      "sha256": "6e7fdda508e91cb0f63de5c15ff79ac63a1584ccafd751c07ca12b7f442101b8",
+      "filename": "Qwen2.5-72B-Instruct-Q4_K_M.gguf",
+      "source": "Ollama",
+      "url": "https://ollama.com/library/qwen2.5:72b-instruct-q4_K_M"
+    }
+  ]
+}

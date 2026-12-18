@@ -129,6 +129,7 @@ def main():
             "--windowed", "--noupx", "--name", "CC-Network", "--paths", "src",
             "--specpath", "build", "--distpath", str(dist), "--workpath", work,
             "--add-data", f"{ROOT / 'LICENSE'}:.",
+            "--add-data", f"{ROOT / 'src/mycellm/cluster/models-v1.json'}:mycellm/cluster",
             "--add-data", f"{ROOT / 'NOTICE'}:.", "--exclude-module", "numpy",
             "--exclude-module", "pytest", "--exclude-module", "PIL",
             *extras, "src/mycellm/cc_windows.py",

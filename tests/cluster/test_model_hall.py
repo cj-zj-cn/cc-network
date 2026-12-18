@@ -1,7 +1,13 @@
 """The public catalog is a UI. It cannot mint credits or invent live capacity."""
 
 from pathlib import Path
+from dataclasses import asdict, replace
+import json
 
+import httpx
+import pytest
+
+from mycellm.cluster import hall_catalog
 from mycellm.cluster.gguf import Model
 from mycellm.cluster.hall_catalog import Catalog, Preferences
 
@@ -36,6 +42,48 @@ def test_public_catalog_does_not_merge_a_changed_local_file(tmp_path):
     changed = catalog.accept(model(path))
     assert catalog.first.model is None
     assert catalog.visible(local=True) == [changed]
+
+
+def test_online_catalog_updates_by_digest_and_keeps_local_files(tmp_path):
+    catalog = Catalog()
+    official = catalog.first
+    local = catalog.accept(model(tmp_path / "local.gguf", official.digest))
+    other = catalog.items[1].listing
+    catalog.apply_online((replace(other, version="新版"), replace(other, sha256="b" * 64)))
+    assert [item.digest for item in catalog.items] == [other.sha256, "b" * 64, official.digest]
+    assert catalog.items[0].listing.version == "新版"
+    assert catalog.visible(local=True) == [local]
+    assert local is official and local.model.path == tmp_path / "local.gguf"
+    catalog.forget(local.model.path)
+    assert official not in catalog.items and not catalog.first.model
+
+
+async def test_download_caches_only_valid_catalog(tmp_path, monkeypatch):
+    cache = tmp_path / "profile" / "models-v1.json"
+    listing = Catalog().items[1].listing
+    document = {"version": 1, "models": [asdict(listing)]}
+    client = httpx.AsyncClient
+
+    def respond(request):
+        assert request.url.scheme == "https" and request.url.host == "raw.githubusercontent.com"
+        return httpx.Response(200, content=json.dumps(document).encode())
+
+    monkeypatch.setattr(hall_catalog.httpx, "AsyncClient", lambda **options: client(
+        **options, transport=httpx.MockTransport(respond)
+    ))
+    assert await hall_catalog.refresh_online(cache) == (listing,)
+    assert hall_catalog.load_cached(cache) == (listing,)
+    document["models"][0]["url"] = "file:///C:/model.gguf"
+    with pytest.raises(ValueError, match="HTTPS"):
+        await hall_catalog.refresh_online(cache)
+    assert hall_catalog.load_cached(cache) == (listing,)
+
+
+def test_catalog_rejects_duplicate_entries_and_unsupported_version():
+    row = asdict(Catalog().first.listing)
+    for version, rows in [(1, [row, row]), (2, [row])]:
+        with pytest.raises(ValueError):
+            hall_catalog.parse_manifest(json.dumps({"version": version, "models": rows}).encode())
 
 
 def test_preferences_are_local_and_bounded(tmp_path):
