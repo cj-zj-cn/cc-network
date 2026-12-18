@@ -1,8 +1,8 @@
 # CC Network · Windows 模型大厅
 
-**[下载 Windows x64 便携包](https://github.com/cj-zj-cn/cc-network/releases/download/v0.1.1-windows.1/CC-Network-Windows-x64.zip)** · [SHA-256 校验文件](https://github.com/cj-zj-cn/cc-network/releases/download/v0.1.1-windows.1/CC-Network-Windows-x64.zip.sha256) · [发布说明](https://github.com/cj-zj-cn/cc-network/releases/tag/v0.1.1-windows.1) · [使用手册](https://github.com/cj-zj-cn/cc-network/blob/v0.1.1-windows.1/WINDOWS.md) · [Windows 源码](https://github.com/cj-zj-cn/cc-network/tree/v0.1.1-windows.1)
+**[下载 Windows x64 便携包](https://github.com/cj-zj-cn/cc-network/releases/download/v0.1.1-windows.2/CC-Network-Windows-x64.zip)** · [SHA-256 校验文件](https://github.com/cj-zj-cn/cc-network/releases/download/v0.1.1-windows.2/CC-Network-Windows-x64.zip.sha256) · [发布说明](https://github.com/cj-zj-cn/cc-network/releases/tag/v0.1.1-windows.2) · [使用手册](https://github.com/cj-zj-cn/cc-network/blob/v0.1.1-windows.2/WINDOWS.md) · [Windows 源码](https://github.com/cj-zj-cn/cc-network/tree/v0.1.1-windows.2)
 
-**v0.1.1-windows.1 · P2P 自动汇合测试版** 修复了勾选「共享时提供发现和助连」后两台电脑可能各自只看到自己的问题。Windows 客户端会自动寻找同一模型的伙伴，现有 Docker 发现节点无需更新。
+**v0.1.1-windows.2 · 在线模型目录测试版** 启动大厅时自动更新模型目录，并查询在线节点和可用路径。支持按名称、版本、量化和下载来源搜索。节点最多的模型排在前面，在线节点表支持双击表头排序。以后只需更新[在线目录清单](https://github.com/cj-zj-cn/cc-network/blob/codex/windows-cc-v01/src/mycellm/cluster/models-v1.json)即可增删模型。
 
 1. 每台电脑下载便携包，按手册核对 SHA-256，完整解压并运行 `CC-Network.exe`。程序尚未签名，模型文件需另行准备。
 2. 选择同一份已校验的 GGUF，点击「开始共享」，在「在线节点」查看伙伴和可承担层数。以 Qwen2.5-14B-Instruct Q4_K_M 为例，各台合计需覆盖 48 层。
