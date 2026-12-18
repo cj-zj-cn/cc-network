@@ -1,3 +1,4 @@
+# Modified for CC Network — Windows compatibility and regression checks.
 """Tests for QUIC framing fix — unidirectional streams must not be parsed as length-prefixed."""
 
 import asyncio
@@ -88,7 +89,8 @@ def test_handshake_captures_peer_addr():
     path.addr = ("10.1.1.81", 54321)
     proto._quic._network_paths = [path]
 
-    event = HandshakeCompleted(alpn_protocol="mycellm-v1", early_data_accepted=False, session_resumed=False)
+    # The handler uses the event type, not TLS fields added in newer aioquic.
+    event = MagicMock(spec=HandshakeCompleted)
     proto.quic_event_received(event)
 
     assert proto._peer_addr == ("10.1.1.81", 54321)
