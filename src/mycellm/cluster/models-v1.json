@@ -121,5 +121,25 @@
       "source": "Hugging Face · bartowski",
       "url": "https://huggingface.co/bartowski/Qwen2.5-Coder-14B-Instruct-GGUF/blob/5b379ec4bf71bafecb5f9081ad28b19939128988/Qwen2.5-Coder-14B-Instruct-Q4_K_M.gguf"
     }
+  ],
+  "previews": [
+    {
+      "title": "DeepSeek-V4-Flash",
+      "scale": "284B",
+      "url": "https://huggingface.co/deepseek-ai/DeepSeek-V4-Flash",
+      "reason": "deepseek4 架构的分层推理尚未接入"
+    },
+    {
+      "title": "DeepSeek-R1-Distill-Qwen-14B",
+      "scale": "14B",
+      "url": "https://huggingface.co/deepseek-ai/DeepSeek-R1-Distill-Qwen-14B",
+      "reason": "待验证具体 GGUF 和跨机推理"
+    },
+    {
+      "title": "GLM-4-9B-Chat",
+      "scale": "9B",
+      "url": "https://huggingface.co/zai-org/glm-4-9b-chat",
+      "reason": "待验证具体 GGUF 和跨机推理"
+    }
   ]
 }
