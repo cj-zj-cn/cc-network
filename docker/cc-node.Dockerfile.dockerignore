@@ -1,6 +1,9 @@
 **
 !LICENSE
 !NOTICE
+!docker/
+docker/*
+!docker/cc_node_smoke.py
 !src/
 src/*
 !src/mycellm/
@@ -13,3 +16,8 @@ src/mycellm/cluster/*
 !src/mycellm/cluster/peer_wire.py
 !src/mycellm/cluster/pool_exchange.py
 !src/mycellm/cluster/pool_node.py
+!src/mycellm/cluster/public_directory.py
+!src/mycellm/cluster/directory_sync.py
+!src/mycellm/cluster/pool_roster.py
+!src/mycellm/cluster/model_dht.py
+!src/mycellm/cluster/pool_agreement.py
