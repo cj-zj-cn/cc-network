@@ -1,0 +1,72 @@
+name: Verify public CC node
+on:
+  push:
+    branches: [check/cc-node-20261218]
+    paths: ['.github/workflows/cc-node-check.yml']
+
+permissions: {}
+
+jobs:
+  check:
+    if: github.repository == 'cj-zj-cn/cc-network'
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    steps:
+      - name: Check the published seed without joining or relaying
+        run: |
+          set -eu
+          docker run --rm --read-only --cap-drop=ALL --security-opt=no-new-privileges -i \
+            --entrypoint python keol/cc-node@sha256:40df0f07d82a6809362de5777be064dace5c19b2b416aa9605944a0fabc316d8 -Bu - <<'PY'
+          import asyncio
+          import time
+          from mycellm.cluster import directory_sync, model_dht, pool_exchange, peer_wire
+
+          seed = (("47.97.85.183", 47681), bytes.fromhex(
+              "3920fef2189d3d9af4af1047610666b361b31bf6a57b10b948f10750319565b5"
+          ))
+
+          async def verify(label, request):
+              for attempt in (1, 2):
+                  start = time.monotonic()
+                  try:
+                      await request()
+                  except Exception as error:
+                      print(label, "attempt", attempt, type(error).__name__, str(error))
+                      if attempt == 1:
+                          await asyncio.sleep(1)
+                  else:
+                      print("PASS", label, round((time.monotonic() - start) * 1000), "ms")
+                      return True
+              return False
+
+          async def query_model(tag):
+              address, pin = seed
+              channel = peer_wire.client(address, peer_wire.ASSIST)
+              transport = peer_wire.UDP(("0.0.0.0", 0), directory_sync._Datagrams(channel))
+              try:
+                  start = time.monotonic()
+                  async with asyncio.timeout(7):
+                      await channel.establish(transport, pin)
+                  print("PASS QUIC public key pin", round((time.monotonic() - start) * 1000), "ms")
+                  async with asyncio.timeout(5):
+                      channel.limit = model_dht._MAX_REPLY
+                      channel.write(b"K\x01F" + tag)
+                      header = await channel.read(model_dht._HEADER.size)
+                      version, contacts, records = model_dht._HEADER.unpack(header)
+                      if version != b"K1" or contacts > model_dht.K or records > model_dht.K + 1:
+                          raise ValueError("Invalid K1 reply")
+                      await channel.read(contacts * model_dht._CONTACT.size + records * model_dht._RECORD_SIZE)
+              finally:
+                  channel.close()
+                  transport.close()
+                  await asyncio.gather(transport.reader, return_exceptions=True)
+
+          async def run():
+              tag = directory_sync.model_tag("a" * 64)
+              signed = await verify("signed discovery", lambda: pool_exchange.probe(seed))
+              k1 = await verify("pinned QUIC and K1", lambda: query_model(tag))
+              if not (signed and k1):
+                  raise SystemExit("Public CC node verification incomplete")
+
+          asyncio.run(run())
+          PY
