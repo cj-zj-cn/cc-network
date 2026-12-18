@@ -9,6 +9,7 @@ even when a P packet is replayed. Only R carries hints. None trigger dialing.
 from __future__ import annotations
 
 import asyncio
+from dataclasses import dataclass
 import hashlib
 import secrets
 import struct
@@ -72,6 +73,13 @@ def _hints(payload: bytes) -> list[Seed]:
     return result
 
 
+@dataclass
+class _Contact:
+    expires: float
+    offset: int = 0
+    live: bool = True
+
+
 class Exchange:
     """One helper's socket, or a short-lived query-only socket without a key."""
 
@@ -81,7 +89,8 @@ class Exchange:
         self._pending = {}
         self._clients = set()
         self._returns = {}
-        self._verified = {}
+        self._verified: dict[Seed, _Contact] = {}
+        self._offset = 0
         self._second = -1
         self._rates = {}
         self._closed = False
@@ -98,23 +107,46 @@ class Exchange:
             future.cancel()
         self._pending.clear()
         self._returns.clear()
-        self._verified.clear()
+        self._verified = {}
+
+    def _expire(self):
+        now = monotonic()
+        self._verified = {s: item for s, item in self._verified.items() if item.expires > now}
 
     def recent(self) -> list[Seed]:
+        self._expire()
+        return [seed for seed, item in reversed(self._verified.items()) if item.live]
+
+    def bindings(self) -> dict[tuple[str, int], bytes]:
+        """Copy unexpired public pins, including contacts that failed a recheck."""
         now = monotonic()
-        self._verified = {s: t for s, t in self._verified.items() if t > now}
-        return list(reversed(self._verified))
+        pins = {addr: key for (addr, key), item in self._verified.items() if item.expires > now}
+        if not self._closed and self._seed and valid_seed(self._seed):
+            pins[self._seed[0]] = self._seed[1]
+        return pins
+
+    def _conflicts(self, seed):
+        self._expire()
+        return any(addr == seed[0] and pin != seed[1] for addr, pin in self._verified)
 
     def _remember(self, seed):
         # Check for conflicts before removing an older endpoint for the same key.
-        if any(addr == seed[0] and pin != seed[1] for addr, pin in self.recent()):
+        if self._conflicts(seed):
             return
-        self._verified = {s: t for s, t in self._verified.items() if s[1] != seed[1]}
-        self._verified[seed] = monotonic() + _RECENT_TTL
-        if len(self._verified) > 32:
-            del self._verified[next(iter(self._verified))]
+        previous = self._verified.get(seed)
+        updated = {s: item for s, item in self._verified.items() if s[1] != seed[1]}
+        updated[seed] = _Contact(monotonic() + _RECENT_TTL, previous.offset if previous else 0)
+        if len(updated) > 32:
+            del updated[next(iter(updated))]
+        self._verified = updated
 
     async def query(self, seed: Seed) -> list[Seed]:
+        # Directory replication can call the shared exchange directly.
+        if not valid_seed(seed):
+            raise ValueError("无效的公共发现节点")
+        seed = unpack_address(pack_address(seed[0])), seed[1]
+        if self._conflicts(seed):
+            raise ValueError("节点公钥指纹不符")
         if self._closed or len(self._pending) + len(self._clients) >= 32:
             raise OSError("节点查询已关闭或达到上限")
         if self._seed and (seed[0] == self._seed[0] or seed[1] == self._seed[1]):
@@ -134,11 +166,18 @@ class Exchange:
         request = request.ljust(_MAX_SIZE, b"\x00")
         nonce = _digest(request)
         future = asyncio.get_running_loop().create_future()
+        previous = self._verified.get(seed)
         self._pending[nonce] = (seed, monotonic() + _TIMEOUT, future)
         try:
             self._transport.sendto(request, seed[0])
             async with asyncio.timeout(_TIMEOUT):
                 return await future
+        except TimeoutError:
+            # Stop sharing the endpoint, but keep its pin until expiry. A newer
+            # successful challenge takes precedence over this older timeout.
+            if previous is not None and self._verified.get(seed) is previous:
+                previous.live = False
+            raise
         finally:
             self._pending.pop(nonce, None)
 
@@ -168,6 +207,19 @@ class Exchange:
         if any(data[offset + (32 if peer else 0) :]):
             return
         hints = [s for s in self.recent() if s[0] != address and s[1] != pin]
+        if len(hints) > _LIMIT:
+            # A fresh proof reorders recent(). Use stable key order so repeated
+            # refreshes don't crowd older live volunteers out of every reply.
+            hints.sort(key=lambda item: item[1])
+            # Only retain per-caller state for already authenticated volunteers.
+            contact = self._verified.get((address, pin)) if peer else None
+            start = (contact.offset if contact else self._offset) % len(hints)
+            hints = hints[start:] + hints[:start]
+            offset = (start + _LIMIT) % len(hints)
+            if contact:
+                contact.offset = offset
+            else:
+                self._offset = offset
         extra = secrets.token_bytes(32) + b"".join(
             _HINT.pack(pack_address(addr), key) for addr, key in hints[:_LIMIT]
         )
@@ -232,8 +284,6 @@ async def probe(seed: Seed, *, helper=None) -> list[Seed]:
     """Verify this seed directly. Every returned neighbor still needs its own probe."""
     if not valid_seed(seed):
         raise ValueError("无效的公共发现节点")
-    address, pin = seed
-    seed = unpack_address(pack_address(address)), pin
     if helper is not None and helper.exchange is not None:
         return await helper.exchange.query(seed)
     return await Exchange()._temporary(seed)
