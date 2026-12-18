@@ -1,0 +1,92 @@
+name: CC node Linux image
+on:
+  push:
+    branches: [release/cc-node-p2p-20261217]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+concurrency:
+  group: cc-node-dockerhub
+  cancel-in-progress: false
+
+jobs:
+  release:
+    if: github.repository == 'cj-zj-cn/cc-network' && github.ref == 'refs/heads/release/cc-node-p2p-20261217'
+    environment: DOCKERHUB_TOKEN
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      IMAGE: keol/cc-node
+      VERSION: p2p-20261217
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build Linux amd64 and test without outside network access
+        run: |
+          set -euo pipefail
+          tag="$IMAGE:$VERSION"
+          docker build --platform linux/amd64 --pull --provenance=false --load \
+            --label "org.opencontainers.image.revision=$GITHUB_SHA" \
+            -f docker/cc-node.Dockerfile -t "$tag" .
+          docker run --rm --network none --read-only --entrypoint python "$tag" /app/cc_node_smoke.py
+          docker run --rm --network none "$tag" --help
+          volume=$(docker volume create)
+          trap 'docker rm -f cc-node-check >/dev/null 2>&1 || true; docker volume rm "$volume"' EXIT
+          for i in 1 2; do
+            docker run --network none --name cc-node-check -d \
+              --mount "type=volume,src=$volume,dst=/data" "$tag" --public-ipv4 1.1.1.1
+            for n in {1..30}; do
+              if docker logs cc-node-check 2>&1 | grep -q 'Windows seed manifest'; then break; fi
+              sleep 1
+            done
+            docker logs cc-node-check
+            test "$(docker inspect -f '{{.State.Running}}' cc-node-check)" = true
+            docker logs cc-node-check 2>&1 | grep -q 'Windows seed manifest'
+            docker cp cc-node-check:/data/cc-nodes.json "$RUNNER_TEMP/seed-$i.json"
+            docker stop cc-node-check
+            docker rm cc-node-check
+          done
+          cmp "$RUNNER_TEMP/seed-1.json" "$RUNNER_TEMP/seed-2.json"
+          docker save -o cc-node-linux-amd64.tar "$tag"
+          sha256sum cc-node-linux-amd64.tar > SHA256SUMS
+          cat SHA256SUMS >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: cc-node-linux-amd64
+          path: |
+            cc-node-linux-amd64.tar
+            SHA256SUMS
+          if-no-files-found: error
+          retention-days: 14
+      - name: Publish and verify Docker Hub tags
+        env:
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$DOCKERHUB_TOKEN" ]]; then
+            echo "::error::DOCKERHUB_TOKEN not configured. Offline image only. Re-run after configuring the secret."
+            echo "Docker Hub publication skipped. Add DOCKERHUB_TOKEN and rerun this job." >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+          export DOCKER_CONFIG="$(mktemp -d)"
+          trap 'docker logout >/dev/null 2>&1 || true' EXIT
+          printf '%s' "$DOCKERHUB_TOKEN" | docker login -u keol --password-stdin
+          unset DOCKERHUB_TOKEN
+          publish() {
+            local tag="$1" digest remote
+            docker push "$tag" | tee "$RUNNER_TEMP/push.log"
+            digest=$(sed -nE 's/^.*digest: (sha256:[0-9a-f]{64}).*/\1/p' "$RUNNER_TEMP/push.log" | tail -1)
+            [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+            remote=$(docker buildx imagetools inspect "$tag" | awk '$1=="Digest:" && !found {print $2; found=1}')
+            test "$remote" = "$digest"
+            echo "$tag = $digest" >> "$GITHUB_STEP_SUMMARY"
+            echo "Verified $tag $digest"
+            verified="$digest"
+          }
+          publish "$IMAGE:$VERSION"
+          version_digest="$verified"
+          docker tag "$IMAGE:$VERSION" "$IMAGE:latest"
+          publish "$IMAGE:latest"
+          test "$verified" = "$version_digest"
