@@ -1,0 +1,172 @@
+diff --git a/examples/cc-split/cc-split.cpp b/examples/cc-split/cc-split.cpp
+index 022fec4..595515e 100644
+--- a/examples/cc-split/cc-split.cpp
++++ b/examples/cc-split/cc-split.cpp
+@@ -79,20 +79,22 @@ void load_backends(bool gpu) {
+     }
+ }
+ 
+-enum class role { head, tail, reference };
++enum class role { head, middle, tail, reference };
+ 
+-metadata inspect(const llama_model & model, role side, uint32_t cut, ggml_backend_dev_t gpu) {
++metadata inspect(const llama_model & model, role side, uint32_t cut, uint32_t middle_end, ggml_backend_dev_t gpu) {
+     metadata m = {};
+     m.layers = llama_model_n_layer(&model);
+     m.width = llama_model_n_embd(&model);
+     m.vocab = llama_vocab_n_tokens(llama_model_get_vocab(&model));
+-    m.first = side == role::tail ? cut : 0;
++    const bool hidden_input = side == role::tail || side == role::middle;
++    const bool hidden_output = side == role::head || side == role::middle;
++    m.first = hidden_input ? cut : 0;
+     m.gpu = gpu != nullptr;
+-    const uint32_t end = side == role::head ? cut : m.layers;
++    const uint32_t end = side == role::middle ? middle_end : side == role::head ? cut : m.layers;
+     require(cut < m.layers && m.layers == model.layers.size(), "invalid cut");
+-    require(bool(model.tok_embd) == (side != role::tail) &&
+-            bool(model.output) == (side != role::head) &&
+-            bool(model.output_norm) == (side != role::head), "incorrect auxiliary weights");
++    require(bool(model.tok_embd) == !hidden_input &&
++            bool(model.output) == !hidden_output &&
++            bool(model.output_norm) == !hidden_output, "incorrect auxiliary weights");
+     for (uint32_t i = 0; i < m.layers; ++i) {
+         const auto & l = model.layers.at(i);
+         const bool assigned = i >= m.first && i < end;
+@@ -119,6 +121,8 @@ metadata inspect(const llama_model & model, role side, uint32_t cut, ggml_backen
+ }
+ 
+ void serve(llama_context * ctx, const llama_vocab * vocab, const metadata & m, role side) {
++    const bool hidden_input = side == role::tail || side == role::middle;
++    const bool hidden_output = side == role::head || side == role::middle;
+     uint32_t used = 0;
+     send_frame('1', &m, sizeof(m));
+     for (;;) {
+@@ -134,7 +138,7 @@ void serve(llama_context * ctx, const llama_vocab * vocab, const metadata & m, r
+             send_frame('R', nullptr, 0);
+             continue;
+         }
+-        if (tag == 'E' && side != role::tail && len && len <= max_text) {
++        if (tag == 'E' && !hidden_input && len && len <= max_text) {
+             std::string text(len, '\0');
+             read_exact(text.data(), len);
+             llama_token ids[context];
+@@ -143,7 +147,7 @@ void serve(llama_context * ctx, const llama_vocab * vocab, const metadata & m, r
+             send_frame('E', ids, n * sizeof(llama_token));
+             continue;
+         }
+-        if (tag == 'P' && side != role::tail && len == 4) {
++        if (tag == 'P' && !hidden_input && len == 4) {
+             llama_token id;
+             read_exact(&id, sizeof(id));
+             require(id >= 0 && id < m.vocab, "invalid token");
+@@ -155,14 +159,15 @@ void serve(llama_context * ctx, const llama_vocab * vocab, const metadata & m, r
+         }
+ 
+         require((tag == 'H' && side == role::head) || (tag == 'T' && side == role::tail) ||
++                (tag == 'M' && side == role::middle) ||
+                 (tag == 'F' && side == role::reference), "invalid command");
+-        const uint32_t stride = side == role::tail ? 2 * m.width : 4;
++        const uint32_t stride = hidden_input ? 2 * m.width : 4;
+         require(len && len % stride == 0 && len / stride <= context - used, "invalid batch");
+         llama_batch batch = {};
+         batch.n_tokens = len / stride;
+         std::vector<float> hidden;
+         std::vector<llama_token> ids;
+-        if (side == role::tail) {
++        if (hidden_input) {
+             std::vector<ggml_fp16_t> wire(len / 2);
+             read_exact(wire.data(), len);
+             hidden.resize(wire.size());
+@@ -182,7 +187,7 @@ void serve(llama_context * ctx, const llama_vocab * vocab, const metadata & m, r
+ 
+         require(llama_decode(ctx, batch) == 0, "decode failed");
+         used += batch.n_tokens;
+-        if (side == role::head) {
++        if (hidden_output) {
+             float * out = llama_get_embeddings(ctx);
+             require(out, "missing activations");
+             std::vector<ggml_fp16_t> wire(size_t(m.width) * batch.n_tokens);
+@@ -190,7 +195,7 @@ void serve(llama_context * ctx, const llama_vocab * vocab, const metadata & m, r
+             for (auto v : wire) {
+                 require((v & 0x7c00) != 0x7c00, "nonfinite output");
+             }
+-            send_frame('H', wire.data(), uint32_t(wire.size() * 2));
++            send_frame(char(tag), wire.data(), uint32_t(wire.size() * 2));
+         } else {
+             const float * logits = llama_get_logits_ith(ctx, -1);
+             require(logits, "missing logits");
+@@ -210,13 +215,18 @@ void serve(llama_context * ctx, const llama_vocab * vocab, const metadata & m, r
+ }
+ 
+ void run(int argc, wchar_t ** argv) {
+-    require(argc == 5, "expected MODEL CUT head|tail|reference gpu|cpu");
++    require(argc == 5 || argc == 6, "expected MODEL CUT head|middle|tail|reference gpu|cpu [END]");
+     const std::wstring mode(argv[3]), device(argv[4]);
+-    require(mode == L"head" || mode == L"tail" || mode == L"reference", "invalid role");
+-    const role side = mode == L"tail" ? role::tail : mode == L"head" ? role::head : role::reference;
++    require(mode == L"head" || mode == L"middle" || mode == L"tail" || mode == L"reference", "invalid role");
++    const role side = mode == L"middle" ? role::middle : mode == L"tail" ? role::tail :
++                      mode == L"head" ? role::head : role::reference;
++    require((side == role::middle) == (argc == 6), "middle role requires an exclusive end");
+     wchar_t * end = nullptr;
+     const auto cut = std::wcstoul(argv[2], &end, 10);
+     require(!*end && cut > 0 && cut < 512, "invalid cut");
++    const auto middle_end = argc == 6 ? std::wcstoul(argv[5], &end, 10) : 0;
++    require(!*end && (!middle_end || (middle_end > cut && middle_end < 512)) &&
++            (side != role::middle || middle_end), "invalid middle end");
+     require(device == L"gpu" || device == L"cpu", "invalid device");
+     bool gpu = device == L"gpu";
+     load_backends(gpu);
+@@ -232,18 +242,19 @@ void run(int argc, wchar_t ** argv) {
+     mp.n_gpu_layers = gpu ? -1 : 0;
+     mp.load_mode = LLAMA_LOAD_MODE_MMAP;
+     mp.cc_cut = side == role::reference ? 0 : cut;
+-    mp.cc_tail = side == role::tail;
++    mp.cc_tail = side == role::tail || side == role::middle;
++    mp.cc_middle_end = middle_end;
+     const auto path = std::filesystem::path(argv[1]).u8string();
+     std::unique_ptr<llama_model, decltype(&llama_model_free)> model(
+         llama_model_load_from_file(path.c_str(), mp), llama_model_free);
+     require(bool(model), "cannot load Qwen2 model (check layer range, file and Vulkan capacity)");
+-    const auto m = inspect(*model, side, cut, devices[0]);
++    const auto m = inspect(*model, side, cut, middle_end, devices[0]);
+ 
+     auto cp = llama_context_default_params();
+     cp.n_ctx = cp.n_batch = context;
+     cp.n_ubatch = 128;
+     cp.n_threads_batch = cp.n_threads = 4;
+-    cp.embeddings = side == role::head;
++    cp.embeddings = side == role::head || side == role::middle;
+     cp.pooling_type = LLAMA_POOLING_TYPE_NONE;
+     cp.offload_kqv = gpu;
+     std::unique_ptr<llama_context, decltype(&llama_free)> ctx(
+diff --git a/include/llama.h b/include/llama.h
+index ffd4c8d..b9672d8 100644
+--- a/include/llama.h
++++ b/include/llama.h
+@@ -369,6 +369,7 @@ extern "C" {
+ #ifdef LLAMA_CC_SPLIT
+         uint32_t cc_cut;      // zero only in the offline full-model reference
+         bool cc_tail;
++        uint32_t cc_middle_end; // exclusive end when cc_tail consumes and emits activations
+ #endif
+     };
+ 
+diff --git a/src/models/qwen2.cpp b/src/models/qwen2.cpp
+index 5067bf8..ccf3c47 100644
+--- a/src/models/qwen2.cpp
++++ b/src/models/qwen2.cpp
+@@ -31,6 +31,13 @@ void llama_model_qwen2::load_arch_tensors(llama_model_loader &) {
+     if (params.cc_tail) {
+         input_flags = TENSOR_SKIP;
+         begin = params.cc_cut;
++        if (params.cc_middle_end) {
++            if (params.cc_middle_end <= params.cc_cut || params.cc_middle_end >= n_layer) {
++                throw std::runtime_error("invalid middle layer range");
++            }
++            output_flags = TENSOR_SKIP;
++            end = params.cc_middle_end;
++        }
+     } else if (params.cc_cut > 0) {
+         output_flags = TENSOR_SKIP;
+         end = params.cc_cut;
