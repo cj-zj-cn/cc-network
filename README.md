@@ -1,4 +1,6 @@
-# CC Network · Windows 模型大厅
+# P2P LLM
+
+**把多台电脑的显卡连起来，一起跑单张显卡装不下的大模型。**
 
 **[下载 Windows x64 便携包](https://github.com/cj-zj-cn/cc-network/releases/download/v0.1.1-windows.2/CC-Network-Windows-x64.zip)** · [SHA-256 校验文件](https://github.com/cj-zj-cn/cc-network/releases/download/v0.1.1-windows.2/CC-Network-Windows-x64.zip.sha256) · [发布说明](https://github.com/cj-zj-cn/cc-network/releases/tag/v0.1.1-windows.2) · [使用手册](https://github.com/cj-zj-cn/cc-network/blob/v0.1.1-windows.2/WINDOWS.md) · [Windows 源码](https://github.com/cj-zj-cn/cc-network/tree/v0.1.1-windows.2)
 
