@@ -146,6 +146,8 @@ async def test_third_node_via_referral_restarts_after_original_seed_goes_offline
     }
     async with running(offline) as discovery:
         await until(lambda: set(discovery.snapshot()) == {ENTRY, NEIGHBOR})
+        assert discovery.published() == (ENTRY,)
+    assert discovery.published() == ()
     assert [s for s, _ in offline.probes] == [ENTRY, NEIGHBOR, THIRD]
     (cache,) = tmp_path.rglob("*.json")
     raw = cache.read_text(encoding="utf-8")
@@ -155,6 +157,7 @@ async def test_third_node_via_referral_restarts_after_original_seed_goes_offline
     offline.replies = {NEIGHBOR: []}
     async with running(offline) as restarted:
         await until(lambda: restarted.snapshot() == [NEIGHBOR])
+        assert restarted.published() == ()  # A cached peer is not a manifest entry.
     assert (NEIGHBOR, None) in offline.probes
     assert not offline.requests
 
@@ -190,6 +193,7 @@ async def test_release_pins_survive_failed_probe_and_conflicting_referral(offlin
     offline.replies = {ENTRY: [impostor], impostor: []}
     async with running(offline) as discovery:
         await until(lambda: discovery.snapshot() == [ENTRY])
+        assert set(discovery.published()) == {ENTRY, NEIGHBOR}
         await asyncio.sleep(0.08)
     assert {s for s, _ in offline.probes} == {ENTRY, NEIGHBOR}
     assert not offline.requests

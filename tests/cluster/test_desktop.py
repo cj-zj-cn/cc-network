@@ -84,6 +84,13 @@ def test_frozen_check(tmp_path, monkeypatch):
     assert report["lobby"] == "ok"
     assert report["hall"] == "ok"
     assert report["ledger"] == [6000000000, 4000000000, 2000000000]
+    assert report["pool_ledger"] == {
+        "held": 6_000_000_000,
+        "paid": 3_000_000_000,
+        "refund": 3_000_000_000,
+        "payouts": {"first": 500_000_000, "middle": 1_000_000_000, "last": 1_500_000_000},
+        "failed_refund": 6_000_000_000,
+    }
     assert not profile.exists()
 
 

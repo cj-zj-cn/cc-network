@@ -86,6 +86,37 @@ def test_local_file_changes_budget_without_publishing_anything(app, monkeypatch,
     assert app.page == "downloads" and not app.downloading
 
 
+def test_catalog_explains_lookup_failures_and_real_zero(app):
+    digest = app.selected.digest
+    assert "查询" in app.pool_info["text"]
+    app._finish("pool", True, (app._pool_epoch, ({}, "节点清单读取失败")))
+    assert "节点清单读取失败" in app.pool_info["text"]
+    app._finish("pool", True, (app._pool_epoch, ({digest: (0, 0, 0, 0)}, "")))
+    assert "在线 0" in app.pool_info["text"]
+    app.search.set("32B")
+    assert "校验" in app.pool_info["text"]
+    assert "暂不可查" not in app.pool_info["text"]
+
+
+def test_startup_scan_queries_new_file_and_ignores_late_results(app, tmp_path, monkeypatch):
+    model = fake(tmp_path / "local.gguf")
+    calls = []
+
+    async def query(digests, seed):
+        calls.append(digests)
+        return dict.fromkeys(digests, (1, 0, 6, 48)), ""
+
+    monkeypatch.setattr(hall_ui.public_pool, "browse_hall", query)
+    app._pool_refresh = time.monotonic() + 60
+    epoch = app._pool_epoch
+    app.events.put(("scan", "found", (model, "")))
+    app.events.put(("scan", "done", 0))
+    wait(app, lambda: model.digest in app.listing.pool_status)
+    assert model.digest in calls[-1]
+    app._finish("pool", True, (epoch, ({}, "目录未响应")))
+    assert app.listing.pool_status[model.digest][0] == 1
+
+
 def test_download_requires_click_and_inspection_before_ready(app, monkeypatch, tmp_path):
     downloader = hall_ui.hall_download
     model = tmp_path / downloader.MODEL_NAME

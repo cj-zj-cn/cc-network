@@ -8,7 +8,9 @@ from dataclasses import replace
 import pytest
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
-from mycellm.cluster import desktop_settings, hall_local, paired, peer, runtime, split_runtime
+from mycellm.cluster import (
+    desktop_settings, hall_local, paired, peer, public_inference, runtime, split_runtime,
+)
 from tests.cluster.test_engine import gguf
 
 
@@ -105,6 +107,7 @@ def workers(monkeypatch, tmp_path):
     monkeypatch.setattr(runtime, "probe", probe)
     monkeypatch.setattr(split_runtime, "prepare_worker", stage)
     monkeypatch.setattr(paired, "Shard", Worker)
+    monkeypatch.setattr(public_inference, "Shard", Worker)
     return instances
 
 
