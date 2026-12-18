@@ -37,6 +37,7 @@ _BLOCKS = {
     12: (256, 144),
     13: (256, 176),
     14: (256, 210),
+    20: (32, 18),  # IQ4_NL, also used in mixed Q2_K files
     30: (1, 2),
 }
 _QUANT = {
@@ -70,7 +71,8 @@ class Model:
     size_bytes: int
     layer_bytes: tuple[int, ...]  # weights and f16 KV cache per transformer block
     overhead_bytes: int
-    cpu_embedding_bytes: int = 0  # part of overhead kept off Vulkan by the Qwen2 split worker
+    cpu_embedding_bytes: int = 0  # input weights kept off Vulkan by the split worker
+    architecture: str = ""
 
     @property
     def layers(self) -> int:
@@ -239,5 +241,6 @@ def inspect_model(path: str | Path, *, cancel=None) -> Model:
         size,
         tuple(weight + cache for weight in weights),
         shared + (512 << 20),
-        untied_embedding if arch == "qwen2" else 0,
+        untied_embedding if arch in ("qwen2", "glm4", "deepseek2") else 0,
+        architecture=arch,
     )

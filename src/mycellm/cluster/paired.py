@@ -142,6 +142,18 @@ def _prompt(text):
     return text
 
 
+def _chat_prompt(model: Model, question: str) -> str:
+    if model.architecture == "glm4":
+        return (
+            "[gMASK]<sop><|system|>\nYou are a helpful assistant."
+            f"<|user|>\n{question}<|assistant|>"
+        )
+    return (
+        "<|im_start|>system\nYou are a helpful assistant.<|im_end|>\n"
+        f"<|im_start|>user\n{question}<|im_end|>\n<|im_start|>assistant\n"
+    )
+
+
 def _model_key(model: Model) -> bytes:
     """Bind the full GGUF and split parameters without exposing local paths or names."""
     shape = struct.pack(
@@ -483,10 +495,7 @@ class Paired:
         w, worker = self._wire, self._worker
         question, from_tail = await self._authorize()
         if self._head:
-            tokens = await worker.tokenize(
-                "<|im_start|>system\nYou are a helpful assistant.<|im_end|>\n"
-                f"<|im_start|>user\n{question}<|im_end|>\n<|im_start|>assistant\n"
-            )
+            tokens = await worker.tokenize(_chat_prompt(self._model, question))
             length = len(tokens)
             if not 0 < length < CONTEXT:
                 raise ValueError("问题过长，已超出上下文")

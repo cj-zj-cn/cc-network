@@ -1,8 +1,8 @@
 diff --git a/examples/cc-split/cc-split.cpp b/examples/cc-split/cc-split.cpp
-index 022fec4..595515e 100644
+index 022fec4..32c919b 100644
 --- a/examples/cc-split/cc-split.cpp
 +++ b/examples/cc-split/cc-split.cpp
-@@ -79,20 +79,22 @@ void load_backends(bool gpu) {
+@@ -79,27 +79,41 @@ void load_backends(bool gpu) {
      }
  }
  
@@ -32,7 +32,28 @@ index 022fec4..595515e 100644
      for (uint32_t i = 0; i < m.layers; ++i) {
          const auto & l = model.layers.at(i);
          const bool assigned = i >= m.first && i < end;
-@@ -119,6 +121,8 @@ metadata inspect(const llama_model & model, role side, uint32_t cut, ggml_backen
+         require(bool(l.attn_norm) == assigned, "incorrect layer placement");
+         if (assigned) {
+-            require((l.wqkv || (l.wq && l.wk && l.wv)) && l.wo && l.ffn_norm &&
+-                    l.ffn_gate && l.ffn_down && l.ffn_up, "incomplete transformer layer");
++            const bool qkv = l.wqkv || (l.wq && l.wk && l.wv);
++            const bool dense = l.ffn_gate && l.ffn_down && l.ffn_up;
++            bool complete = qkv && dense;
++            if (model.arch == LLM_ARCH_GLM4) {
++                complete = qkv && l.attn_post_norm && l.ffn_post_norm && l.ffn_down && l.ffn_up;
++            } else if (model.arch == LLM_ARCH_DEEPSEEK2) {
++                const bool mla = (l.wq || (l.wq_a && l.wq_b && l.attn_q_a_norm)) &&
++                    l.wkv_a_mqa && l.attn_kv_a_norm && (l.wkv_b || (l.wk_b && l.wv_b));
++                const bool experts = l.ffn_gate_inp && l.ffn_down_exps &&
++                    (l.ffn_gate_up_exps || (l.ffn_gate_exps && l.ffn_up_exps)) &&
++                    l.ffn_gate_shexp && l.ffn_down_shexp && l.ffn_up_shexp;
++                complete = mla && (i < model.hparams.n_layer_dense_lead ? dense : experts);
++            }
++            require(complete && l.wo && l.ffn_norm, "incomplete transformer layer");
+             ++m.loaded;
+         }
+     }
+@@ -119,6 +133,8 @@ metadata inspect(const llama_model & model, role side, uint32_t cut, ggml_backen
  }
  
  void serve(llama_context * ctx, const llama_vocab * vocab, const metadata & m, role side) {
@@ -41,7 +62,7 @@ index 022fec4..595515e 100644
      uint32_t used = 0;
      send_frame('1', &m, sizeof(m));
      for (;;) {
-@@ -134,7 +138,7 @@ void serve(llama_context * ctx, const llama_vocab * vocab, const metadata & m, r
+@@ -134,7 +150,7 @@ void serve(llama_context * ctx, const llama_vocab * vocab, const metadata & m, r
              send_frame('R', nullptr, 0);
              continue;
          }
@@ -50,7 +71,7 @@ index 022fec4..595515e 100644
              std::string text(len, '\0');
              read_exact(text.data(), len);
              llama_token ids[context];
-@@ -143,7 +147,7 @@ void serve(llama_context * ctx, const llama_vocab * vocab, const metadata & m, r
+@@ -143,7 +159,7 @@ void serve(llama_context * ctx, const llama_vocab * vocab, const metadata & m, r
              send_frame('E', ids, n * sizeof(llama_token));
              continue;
          }
@@ -59,7 +80,7 @@ index 022fec4..595515e 100644
              llama_token id;
              read_exact(&id, sizeof(id));
              require(id >= 0 && id < m.vocab, "invalid token");
-@@ -155,14 +159,15 @@ void serve(llama_context * ctx, const llama_vocab * vocab, const metadata & m, r
+@@ -155,14 +171,15 @@ void serve(llama_context * ctx, const llama_vocab * vocab, const metadata & m, r
          }
  
          require((tag == 'H' && side == role::head) || (tag == 'T' && side == role::tail) ||
@@ -77,7 +98,7 @@ index 022fec4..595515e 100644
              std::vector<ggml_fp16_t> wire(len / 2);
              read_exact(wire.data(), len);
              hidden.resize(wire.size());
-@@ -182,7 +187,7 @@ void serve(llama_context * ctx, const llama_vocab * vocab, const metadata & m, r
+@@ -182,7 +199,7 @@ void serve(llama_context * ctx, const llama_vocab * vocab, const metadata & m, r
  
          require(llama_decode(ctx, batch) == 0, "decode failed");
          used += batch.n_tokens;
@@ -86,7 +107,7 @@ index 022fec4..595515e 100644
              float * out = llama_get_embeddings(ctx);
              require(out, "missing activations");
              std::vector<ggml_fp16_t> wire(size_t(m.width) * batch.n_tokens);
-@@ -190,7 +195,7 @@ void serve(llama_context * ctx, const llama_vocab * vocab, const metadata & m, r
+@@ -190,7 +207,7 @@ void serve(llama_context * ctx, const llama_vocab * vocab, const metadata & m, r
              for (auto v : wire) {
                  require((v & 0x7c00) != 0x7c00, "nonfinite output");
              }
@@ -95,7 +116,7 @@ index 022fec4..595515e 100644
          } else {
              const float * logits = llama_get_logits_ith(ctx, -1);
              require(logits, "missing logits");
-@@ -210,13 +215,18 @@ void serve(llama_context * ctx, const llama_vocab * vocab, const metadata & m, r
+@@ -210,13 +227,18 @@ void serve(llama_context * ctx, const llama_vocab * vocab, const metadata & m, r
  }
  
  void run(int argc, wchar_t ** argv) {
@@ -117,7 +138,7 @@ index 022fec4..595515e 100644
      require(device == L"gpu" || device == L"cpu", "invalid device");
      bool gpu = device == L"gpu";
      load_backends(gpu);
-@@ -232,18 +242,19 @@ void run(int argc, wchar_t ** argv) {
+@@ -232,18 +254,19 @@ void run(int argc, wchar_t ** argv) {
      mp.n_gpu_layers = gpu ? -1 : 0;
      mp.load_mode = LLAMA_LOAD_MODE_MMAP;
      mp.cc_cut = side == role::reference ? 0 : cut;
@@ -127,8 +148,9 @@ index 022fec4..595515e 100644
      const auto path = std::filesystem::path(argv[1]).u8string();
      std::unique_ptr<llama_model, decltype(&llama_model_free)> model(
          llama_model_load_from_file(path.c_str(), mp), llama_model_free);
-     require(bool(model), "cannot load Qwen2 model (check layer range, file and Vulkan capacity)");
+-    require(bool(model), "cannot load Qwen2 model (check layer range, file and Vulkan capacity)");
 -    const auto m = inspect(*model, side, cut, devices[0]);
++    require(bool(model), "cannot load split model (check architecture, layer range, file and Vulkan capacity)");
 +    const auto m = inspect(*model, side, cut, middle_end, devices[0]);
  
      auto cp = llama_context_default_params();
@@ -152,6 +174,205 @@ index ffd4c8d..b9672d8 100644
  #endif
      };
  
+diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
+index 1db3be8..374a4f7 100644
+--- a/src/llama-graph.cpp
++++ b/src/llama-graph.cpp
+@@ -2846,6 +2846,17 @@ ggml_tensor * llm_graph_context::build_inp_embd(ggml_tensor * tok_embd, float to
+ 
+     auto inp = std::make_unique<llm_graph_input_embd>(n_embd_inp);
+ 
++#ifdef LLAMA_CC_SPLIT
++    if (!tok_embd) {
++        inp->embd = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_embd_inp, ubatch.n_tokens);
++        cb(inp->embd, "inp_embd", -1);
++        ggml_set_input(inp->embd);
++        auto * hidden = inp->embd;
++        res->add_input(std::move(inp));
++        return hidden;
++    }
++#endif
++
+     // mixed path (ubatch.is_mixed()): set_rows the token rows into a copy of the embd rows, with its own inputs as select branches must not share tensors
+     // TODO: use inp->tokens and inp->embd once ggml_build_forward_select allows it
+     const bool has_mixed = llm_arch_supports_mixed_batch(model.arch) && cparams.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT;
+diff --git a/src/llama-model.cpp b/src/llama-model.cpp
+index 840c43a..6251748 100644
+--- a/src/llama-model.cpp
++++ b/src/llama-model.cpp
+@@ -438,8 +438,9 @@ llama_model * llama_model_create(llm_arch arch, const llama_model_params & param
+ llama_model * llama_model_create(llama_model_loader & ml, const llama_model_params & params) {
+     llm_arch arch = ml.get_arch();
+ #ifdef LLAMA_CC_SPLIT
+-    if (arch != LLM_ARCH_QWEN2 || ml.files.size() != 1) {
+-        throw std::runtime_error("cc-split requires a single-file Qwen2 model");
++    if ((arch != LLM_ARCH_QWEN2 && arch != LLM_ARCH_GLM4 && arch != LLM_ARCH_DEEPSEEK2) ||
++            ml.files.size() != 1) {
++        throw std::runtime_error("cc-split requires a supported single-file text model");
+     }
+ #endif
+     if (arch == LLM_ARCH_UNKNOWN) {
+diff --git a/src/models/deepseek2.cpp b/src/models/deepseek2.cpp
+index dff61a9..94b1547 100644
+--- a/src/models/deepseek2.cpp
++++ b/src/models/deepseek2.cpp
+@@ -1,4 +1,5 @@
+ #include "models.h"
++#include "cc-split-range.h"
+ 
+ float llama_model_deepseek2::get_yarn_attn_factor(const llama_cparams & cparams) const {
+     // [TAG_DEEPSEEK2_YARN_LOG_MUL_FIX]
+@@ -87,19 +88,29 @@ void llama_model_deepseek2::load_arch_tensors(llama_model_loader & ml) {
+ 
+     const int64_t n_ff_exp        = hparams.n_ff_exp();
+ 
+-    tok_embd = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), {n_embd, n_vocab}, 0);
++    int input_flags = 0;
++    int output_flags = 0;
++#ifdef LLAMA_CC_SPLIT
++    const cc_split_range range(params, hparams);
++    input_flags = range.input;
++    output_flags = range.output;
++#endif
++    tok_embd = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), {n_embd, n_vocab}, input_flags);
+ 
+     // output
+-    output_norm = create_tensor(tn(LLM_TENSOR_OUTPUT_NORM, "weight"), {n_embd}, 0);
++    output_norm = create_tensor(tn(LLM_TENSOR_OUTPUT_NORM, "weight"), {n_embd}, output_flags);
+     // try to load output.weight, if not found, use token_embd (tied embeddings)
+-    output      = create_tensor(tn(LLM_TENSOR_OUTPUT,      "weight"), {n_embd, n_vocab}, TENSOR_NOT_REQUIRED);
+-    if (!output) {
++    output      = create_tensor(tn(LLM_TENSOR_OUTPUT,      "weight"), {n_embd, n_vocab}, TENSOR_NOT_REQUIRED | output_flags);
++    if (!output && !output_flags) {
+         output = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), {n_embd, n_vocab}, TENSOR_DUPLICATED);
+     }
+ 
+     for (int i = 0; i < n_layer_all; ++i) {
+         auto & layer = layers[i];
+-        const int flags = i < n_layer ? trunk_flags : mtp_flags;
++        int flags = i < n_layer ? trunk_flags : mtp_flags;
++#ifdef LLAMA_CC_SPLIT
++        flags |= range.layer(i);
++#endif
+ 
+         layer.attn_norm = create_tensor(tn(LLM_TENSOR_ATTN_NORM, "weight", i), {n_embd}, flags);
+         if (q_lora_rank > 0) {
+@@ -456,9 +467,14 @@ llama_model_deepseek2::graph::graph(const llm_graph_params & params) :
+     auto * inp_attn_kv = !is_mla ? build_attn_inp_kv() : nullptr;
+     auto * inp_attn_k  =  is_mla ? build_attn_inp_k()  : nullptr;
+ 
+-    ggml_tensor * inp_out_ids = build_inp_out_ids();
++    ggml_tensor * inp_out_ids = model.output_norm ? build_inp_out_ids() : nullptr;
+ 
+     for (int il = 0; il < n_layer; ++il) {
++#ifdef LLAMA_CC_SPLIT
++        if (!model.layers[il].attn_norm) {
++            continue;
++        }
++#endif
+         ggml_tensor * inpSA = inpL;
+ 
+         // norm
+@@ -683,6 +699,12 @@ llama_model_deepseek2::graph::graph(const llm_graph_params & params) :
+     }
+     cur = inpL;
+ 
++#ifdef LLAMA_CC_SPLIT
++    if (!model.output_norm) {
++        res->t_embd = cur;
++        return;
++    }
++#endif
+     cur = build_norm(cur, model.output_norm, NULL, LLM_NORM_RMS, -1);
+ 
+     cb(cur, "h_nextn", -1);
+diff --git a/src/models/glm4.cpp b/src/models/glm4.cpp
+index f2f9c2f..29e9718 100644
+--- a/src/models/glm4.cpp
++++ b/src/models/glm4.cpp
+@@ -1,4 +1,5 @@
+ #include "models.h"
++#include "cc-split-range.h"
+ 
+ void llama_model_glm4::load_arch_hparams(llama_model_loader & ml) {
+     ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS,    hparams.f_norm_rms_eps);
+@@ -15,18 +16,28 @@ void llama_model_glm4::load_arch_hparams(llama_model_loader & ml) {
+ void llama_model_glm4::load_arch_tensors(llama_model_loader &) {
+     LLAMA_LOAD_LOCALS;
+ 
+-    tok_embd = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), {n_embd, n_vocab}, 0);
++    int input_flags = 0;
++    int output_flags = 0;
++#ifdef LLAMA_CC_SPLIT
++    const cc_split_range range(params, hparams);
++    input_flags = range.input;
++    output_flags = range.output;
++#endif
++    tok_embd = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), {n_embd, n_vocab}, input_flags);
+ 
+     // output
+-    output_norm = create_tensor(tn(LLM_TENSOR_OUTPUT_NORM, "weight"), {n_embd}, 0);
+-    output      = create_tensor(tn(LLM_TENSOR_OUTPUT,      "weight"), {n_embd, n_vocab}, TENSOR_NOT_REQUIRED);
++    output_norm = create_tensor(tn(LLM_TENSOR_OUTPUT_NORM, "weight"), {n_embd}, output_flags);
++    output      = create_tensor(tn(LLM_TENSOR_OUTPUT,      "weight"), {n_embd, n_vocab}, TENSOR_NOT_REQUIRED | output_flags);
+     // if output is NULL, init from the input tok embed
+-    if (output == NULL) {
++    if (output == NULL && !output_flags) {
+         output = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), {n_embd, n_vocab}, TENSOR_DUPLICATED);
+     }
+ 
+     for (int i = 0; i < n_layer_all; ++i) {
+         int flags = 0;
++#ifdef LLAMA_CC_SPLIT
++        flags |= range.layer(i);
++#endif
+         if (i >= n_layer) {
+             // skip all tensors in the NextN layers
+             flags |= TENSOR_SKIP;
+@@ -80,7 +91,11 @@ llama_model_glm4::graph::graph(const llm_graph_params & params) : llm_graph_cont
+     inpL = build_inp_embd(model.tok_embd);
+ 
+     bool use_mrope = hparams.use_mrope();
+-    if (ubatch.embd && !use_mrope) {
++    if (ubatch.embd && !use_mrope
++#ifdef LLAMA_CC_SPLIT
++            && model.tok_embd
++#endif
++    ) {
+         // unfortunately, we need to forcefully stop here, to avoid users complaining about wrong results
+         GGML_ABORT("This GGUF does not support multimodal. Please reconvert it.");
+     }
+@@ -90,11 +105,16 @@ llama_model_glm4::graph::graph(const llm_graph_params & params) : llm_graph_cont
+ 
+     auto * inp_attn = build_attn_inp_kv();
+ 
+-    ggml_tensor * inp_out_ids = build_inp_out_ids();
++    ggml_tensor * inp_out_ids = model.output_norm ? build_inp_out_ids() : nullptr;
+ 
+     // Only process up to last layer (skip final NextN layer)
+     // Final layer tensors are loaded but not processed in forward pass
+     for (int il = 0; il < n_layer; ++il) {
++#ifdef LLAMA_CC_SPLIT
++        if (!model.layers[il].attn_norm) {
++            continue;
++        }
++#endif
+         ggml_tensor * inpSA = inpL;
+ 
+         // Pre-attention norm
+@@ -157,6 +177,12 @@ llama_model_glm4::graph::graph(const llm_graph_params & params) : llm_graph_cont
+         inpL = cur;
+     }
+     // Final norm
++#ifdef LLAMA_CC_SPLIT
++    if (!model.output_norm) {
++        res->t_embd = inpL;
++        return;
++    }
++#endif
+     cur = build_norm(inpL, model.output_norm, NULL, LLM_NORM_RMS, -1);
+ 
+     cb(cur, "result_norm", -1);
 diff --git a/src/models/qwen2.cpp b/src/models/qwen2.cpp
 index 5067bf8..ccf3c47 100644
 --- a/src/models/qwen2.cpp
@@ -170,3 +391,36 @@ index 5067bf8..ccf3c47 100644
      } else if (params.cc_cut > 0) {
          output_flags = TENSOR_SKIP;
          end = params.cc_cut;
+diff --git a/src/models/cc-split-range.h b/src/models/cc-split-range.h
+new file mode 100644
+--- /dev/null
++++ b/src/models/cc-split-range.h
+@@ -0,0 +1,28 @@
++#pragma once
++
++#ifdef LLAMA_CC_SPLIT
++struct cc_split_range {
++    uint32_t begin;
++    uint32_t end;
++    int input;
++    int output;
++
++    cc_split_range(const llama_model_params & params, const llama_hparams & hparams) :
++        begin(params.cc_tail ? params.cc_cut : 0),
++        end(params.cc_middle_end ? params.cc_middle_end :
++            params.cc_tail || !params.cc_cut ? hparams.n_layer() : params.cc_cut),
++        input(params.cc_tail ? llama_model_loader::TENSOR_SKIP : 0),
++        output(end < hparams.n_layer() ? llama_model_loader::TENSOR_SKIP : 0) {
++        if (begin >= end || params.cc_cut >= hparams.n_layer() ||
++            (params.cc_middle_end && (!params.cc_tail || end >= hparams.n_layer())) ||
++            hparams.n_layer_nextn || hparams.use_mrope() || hparams.n_ctx_train < 2048 ||
++            hparams.n_embd > 16384 || hparams.n_layer() > 512) {
++            throw std::runtime_error("unsupported model or layer range for cc-split");
++        }
++    }
++
++    int layer(uint32_t index) const {
++        return index < begin || index >= end ? llama_model_loader::TENSOR_SKIP : 0;
++    }
++};
++#endif

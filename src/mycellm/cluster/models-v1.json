@@ -50,6 +50,31 @@
       "filename": "Qwen2.5-72B-Instruct-Q4_K_M.gguf",
       "source": "Ollama",
       "url": "https://ollama.com/library/qwen2.5:72b-instruct-q4_K_M"
+    },
+    {
+      "title": "GLM-4-9B-Chat",
+      "version": "0414 · 分层推理可用",
+      "scale": "9B",
+      "quantization": "Q2_K",
+      "sha256": "8f6ad4ae6d9bb4cca4de34694211bc669bf8df1e71b69c4c2629fc8608ecf1bf",
+      "filename": "THUDM_GLM-4-9B-0414-Q2_K.gguf",
+      "source": "Hugging Face / ModelScope",
+      "url": "https://huggingface.co/bartowski/THUDM_GLM-4-9B-0414-GGUF/resolve/main/THUDM_GLM-4-9B-0414-Q2_K.gguf",
+      "modelscope": "https://www.modelscope.cn/models/bartowski/THUDM_GLM-4-9B-0414-GGUF/resolve/master/THUDM_GLM-4-9B-0414-Q2_K.gguf"
+    }
+  ],
+  "previews": [
+    {
+      "title": "DeepSeek-V4-Flash",
+      "scale": "284B",
+      "url": "https://huggingface.co/deepseek-ai/DeepSeek-V4-Flash",
+      "reason": "deepseek4 架构的分层推理尚未接入"
+    },
+    {
+      "title": "DeepSeek-R1-Distill-Qwen-14B",
+      "scale": "14B",
+      "url": "https://huggingface.co/deepseek-ai/DeepSeek-R1-Distill-Qwen-14B",
+      "reason": "待验证具体 GGUF 和跨机推理"
     }
   ]
 }

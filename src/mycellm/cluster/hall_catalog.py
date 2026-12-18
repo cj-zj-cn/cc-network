@@ -21,7 +21,7 @@ from .gguf import Model
 _QWEN_3B = "5ee4f07cdb9beadbbb293e85803c569b01bd37ed059d2715faa7bb405f31caa6"
 _BUILTIN = Path(__file__).with_name("models-v1.json")
 _URL = (
-    "https://raw.githubusercontent.com/cj-zj-cn/cc-network/refs/heads/"
+    "https://raw.githubusercontent.com/cj-zj-cn/p2p-llm/refs/heads/"
     "codex/windows-cc-v01/src/mycellm/cluster/models-v1.json"
 )
 MAX_MODELS = 256
@@ -38,9 +38,27 @@ class Listing:
     filename: str
     source: str
     url: str
+    modelscope: str = ""
 
 
-def parse_manifest(data: bytes) -> tuple[Listing, ...]:
+@dataclass(frozen=True)
+class Preview:
+    title: str
+    scale: str
+    url: str
+    reason: str
+
+
+def _source_url(value: str):
+    url = urlsplit(value)
+    if (url.scheme != "https" or not url.hostname
+            or not re.fullmatch(r"[a-z0-9.-]+\.[a-z]+", url.hostname)
+            or url.username is not None or url.port not in (None, 443)
+            or "\\" in value or any(char.isspace() for char in value)):
+        raise ValueError("模型目录来源须为 HTTPS 网站")
+
+
+def parse_manifest(data: bytes) -> tuple[Listing | Preview, ...]:
     if len(data) > _MAX_BYTES:
         raise ValueError("模型目录超出大小限制")
     doc = json.loads(data)
@@ -62,23 +80,43 @@ def parse_manifest(data: bytes) -> tuple[Listing, ...]:
                     or (not value and key != "scale") or (value and not value.isprintable())):
                 raise ValueError(f"模型目录字段无效（{key}）")
             fields[key] = value
-        entry = Listing(**fields)
+        modelscope = row.get("modelscope", "")
+        if not isinstance(modelscope, str) or len(modelscope) > 512:
+            raise ValueError("ModelScope 来源无效")
+        if modelscope:
+            _source_url(modelscope)
+            if urlsplit(modelscope).hostname not in ("modelscope.cn", "www.modelscope.cn"):
+                raise ValueError("ModelScope 来源域名无效")
+        entry = Listing(**fields, modelscope=modelscope)
         if (not re.fullmatch(r"[0-9a-f]{64}", entry.sha256) or entry.sha256 in seen
                 or not entry.filename.lower().endswith(".gguf")
                 or any(char in entry.filename for char in '/\\:')):
             raise ValueError("模型目录中的文件标识无效或重复")
-        url = urlsplit(entry.url)
-        if (url.scheme != "https" or not url.hostname
-                or not re.fullmatch(r"[a-z0-9.-]+\.[a-z]+", url.hostname)
-                or url.username is not None or url.port not in (None, 443)
-                or "\\" in entry.url or any(char.isspace() for char in entry.url)):
-            raise ValueError("模型目录下载来源须为 HTTPS 网站")
+        _source_url(entry.url)
         seen.add(entry.sha256)
+        listings.append(entry)
+    previews = doc.get("previews", [])
+    if not isinstance(previews, list) or len(listings) + len(previews) > MAX_MODELS:
+        raise ValueError("待支持模型条目数无效")
+    titles = {entry.title.casefold() for entry in listings}
+    for row in previews:
+        limits = {"title": 100, "scale": 16, "url": 512, "reason": 100}
+        if not isinstance(row, dict) or row.keys() != limits.keys() or any(
+            not isinstance(row[key], str) or not 1 <= len(row[key]) <= size
+            or not row[key].isprintable() or row[key] != row[key].strip()
+            for key, size in limits.items()
+        ):
+            raise ValueError("待支持模型条目无效")
+        entry = Preview(**row)
+        if entry.title.casefold() in titles:
+            raise ValueError("模型目录标题重复")
+        titles.add(entry.title.casefold())
+        _source_url(entry.url)
         listings.append(entry)
     return tuple(listings)
 
 
-def load_cached(path: Path) -> tuple[Listing, ...]:
+def load_cached(path: Path) -> tuple[Listing | Preview, ...]:
     try:
         with path.open("rb") as stream:
             return parse_manifest(stream.read(_MAX_BYTES + 1))
@@ -98,7 +136,7 @@ def _save(path: Path, data: bytes):
         temp.unlink(missing_ok=True)
 
 
-async def refresh_online(cache: Path) -> tuple[Listing, ...]:
+async def refresh_online(cache: Path) -> tuple[Listing | Preview, ...]:
     try:
         headers = {"Accept-Encoding": "identity", "Cache-Control": "no-cache"}
         async with asyncio.timeout(10), httpx.AsyncClient(
@@ -127,7 +165,7 @@ async def refresh_online(cache: Path) -> tuple[Listing, ...]:
 @dataclass(eq=False)
 class Item:
     digest: str
-    listing: Listing | None = None
+    listing: Listing | Preview | None = None
     model: Model | None = None
     tag: str = ""
 
@@ -141,6 +179,8 @@ class Item:
 
     @property
     def filename(self):
+        if self.preview:
+            return ""
         return self.listing.filename if self.listing else self.tag or self.model.path.name
 
     @property
@@ -148,11 +188,19 @@ class Item:
         return self.listing.url if self.listing else ""
 
     @property
+    def modelscope(self):
+        return self.listing.modelscope if isinstance(self.listing, Listing) else ""
+
+    @property
     def quantization(self):
+        if self.preview:
+            return "待支持"
         return self.model.quantization if self.model else self.listing.quantization
 
     @property
     def release_info(self):
+        if self.preview:
+            return self.listing.reason
         if self.listing:
             return f"{self.listing.version}   ·   {self.quantization}   ·   {self.listing.source}"
         return f"{self.quantization}   ·   本地 GGUF"
@@ -160,6 +208,10 @@ class Item:
     @property
     def automatic(self):
         return self.digest == hall_download.MODEL_SHA256
+
+    @property
+    def preview(self):
+        return isinstance(self.listing, Preview)
 
     @property
     def size(self):
@@ -172,7 +224,12 @@ class Item:
 
 class Catalog:
     def __init__(self):
-        self.items = [Item(entry.sha256, entry) for entry in parse_manifest(_BUILTIN.read_bytes())]
+        entries = parse_manifest(_BUILTIN.read_bytes())
+        self._builtin_listings = {
+            entry.title.casefold(): entry for entry in entries if isinstance(entry, Listing)
+        }
+        self.items = [Item(entry.sha256, entry) for entry in entries if isinstance(entry, Listing)]
+        self.previews = [Item("", entry) for entry in entries if isinstance(entry, Preview)]
         self.first = next((item for item in self.items if item.automatic), None)
         if self.first is None:
             self.first = Item(hall_download.MODEL_SHA256, Listing(
@@ -185,7 +242,22 @@ class Catalog:
 
     def apply_online(self, entries):
         existing = {item.digest: item for item in [*self.items, self.first]}
-        online = {entry.sha256: entry for entry in entries}
+        online = {entry.sha256: entry for entry in entries if isinstance(entry, Listing)}
+        online_titles = {entry.title.casefold() for entry in online.values()}
+        pending = []
+        for entry in entries:
+            if isinstance(entry, Preview):
+                title = entry.title.casefold()
+                builtin = self._builtin_listings.get(title)
+                # Older catalog feeds can still list an already shipped model as a preview.
+                if builtin is None:
+                    pending.append(entry)
+                elif title not in online_titles and builtin.sha256 not in online:
+                    online[builtin.sha256] = builtin
+        previews = {item.listing: item for item in self.previews}
+        self.previews = [
+            previews.get(entry) or Item("", entry) for entry in pending
+        ]
         self._published = set(online)
         self.items = [
             existing.get(digest) or Item(digest, entry)
@@ -202,7 +274,7 @@ class Catalog:
     def visible(self, query="", local=False):
         terms = query.casefold().split()
         result = []
-        for item in self.items:
+        for item in (self.items if local else [*self.items, *self.previews]):
             if local and not item.model:
                 continue
             text = f"{item.title} {item.filename} {item.release_info} {item.tag} {item.digest} {item.url}"

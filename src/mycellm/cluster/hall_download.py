@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import ctypes
 import os
 import shutil
 import stat
@@ -13,6 +14,7 @@ from contextlib import ExitStack, suppress
 from pathlib import Path
 from time import monotonic
 from typing import Protocol
+from urllib.parse import urlsplit
 
 import httpx
 
@@ -24,6 +26,7 @@ MODEL_BYTES = 8_988_110_272
 SOURCES = {
     "ModelScope": "https://modelscope.cn/models/Qwen/Qwen2.5-14B-Instruct-GGUF/resolve/master",
     "Hugging Face": "https://huggingface.co/Qwen/Qwen2.5-14B-Instruct-GGUF/resolve/main",
+    "HF Mirror": "https://hf-mirror.com/Qwen/Qwen2.5-14B-Instruct-GGUF/resolve/main",
 }
 _PARTS = (
     (
@@ -45,6 +48,35 @@ _PARTS = (
 _CACHE = ".cc-qwen-14b-q4-k-m"
 _BLOCK = 4 << 20
 _PROGRESS_INTERVAL = 0.25
+
+
+def windows_geoid() -> int | None:
+    if os.name != "nt":
+        return None
+    try:
+        geoid = ctypes.windll.kernel32.GetUserGeoID(16)  # GEOCLASS_NATION
+    except (AttributeError, OSError):
+        return None
+    return geoid if geoid > 0 else None
+
+
+def source_order(geoid: int | None) -> tuple[str, ...]:
+    if geoid == 45:  # China
+        return "ModelScope", "HF Mirror", "Hugging Face"
+    if geoid is None:
+        return "ModelScope", "Hugging Face", "HF Mirror"
+    return "Hugging Face", "ModelScope", "HF Mirror"
+
+
+def source_page(url: str, modelscope: str, geoid: int | None) -> str:
+    if geoid != 45:
+        return url
+    if modelscope:
+        return modelscope
+    source = urlsplit(url)
+    if source.netloc == "huggingface.co":
+        return source._replace(netloc="hf-mirror.com").geturl()
+    return url
 
 
 class Progress(Protocol):
@@ -112,7 +144,7 @@ def _trusted_request(request):
         or url.userinfo
         or not any(
             url.host == host or url.host.endswith("." + host)
-            for host in ("modelscope.cn", "huggingface.co", "hf.co")
+            for host in ("modelscope.cn", "huggingface.co", "hf.co", "hf-mirror.com")
         )
     ):
         raise httpx.RequestError("非官方下载地址")
@@ -228,7 +260,7 @@ def download(
     progress: Progress,
     cancel: threading.Event,
 ) -> Path:
-    """Run on a worker thread. Auto mode prefers the last successful official source."""
+    """Run on a worker thread. Auto mode starts with the regional source order."""
     if source is not None and source not in SOURCES:
         raise ValueError("请选择已知的官方下载来源")
     _check_cancel(cancel)
@@ -246,7 +278,8 @@ def download(
     with ExitStack() as resources:
         progress("正在校验合并工具", 0, 1)
         stage = runtime._stage_runtime(desktop_settings.runtime_dir(), resources)
-        _parts(cache, [source] if source else list(SOURCES), resources, progress, cancel)
+        _parts(cache, [source] if source else list(source_order(windows_geoid())),
+               resources, progress, cancel)
         _space(cache, MODEL_BYTES)
         with tempfile.TemporaryDirectory(dir=cache) as tmp:
             output = Path(tmp) / "merged.gguf"

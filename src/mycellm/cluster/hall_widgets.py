@@ -219,6 +219,8 @@ class ModelList(tk.Frame):
         return max(1, self.view.winfo_height() // self.HEIGHT)
 
     def unavailable(self, entry):
+        if entry.preview:
+            return "尚未接入分层推理"
         if not entry.digest:
             return "需校验文件"
         if entry.digest == self.sharing_digest:
@@ -310,7 +312,9 @@ class ModelList(tk.Frame):
                               font=(FONT, -12), fill=TEAL)
                 c.create_text(network_x, top + 48, text=coverage, font=(FONT, -12), fill=MUTED)
             text, color = (
-                ("已校验", TEAL)
+                ("待支持", MUTED)
+                if entry.preview
+                else ("已校验", TEAL)
                 if entry.model
                 else ("可下载", "#375fa3")
                 if entry.automatic

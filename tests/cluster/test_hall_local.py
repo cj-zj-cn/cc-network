@@ -73,6 +73,23 @@ def test_inspect_validates_local_model(home):
         local.inspect(home / "missing.gguf")
 
 
+@pytest.mark.parametrize("arch", ["glm4", "deepseek2"])
+def test_inspect_admits_supported_text_architectures(home, arch):
+    keys = {
+        "general.architecture": arch,
+        f"{arch}.context_length": 2048,
+        f"{arch}.block_count": 2,
+        f"{arch}.attention.head_count": 4,
+        f"{arch}.attention.head_count_kv": 2,
+        f"{arch}.embedding_length": 128,
+    }
+    path = write(home / "other.gguf", gguf(**keys))
+    assert local.inspect(path).layers == 2
+    keys[f"{arch}.nextn_predict_layers"] = 1
+    with pytest.raises(ValueError, match="NextN"):
+        local.inspect(write(path, gguf(**keys)))
+
+
 def test_inspect_rejects_adapter_declared_after_tokenizer(home):
     metadata = {"tokenizer.ggml.model": "gpt2", "general.type": "adapter"}
     path = write(home / "adapter.gguf", gguf(**metadata))

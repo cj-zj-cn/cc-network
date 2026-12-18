@@ -19,6 +19,7 @@ from .gguf import Model, _Reader
 
 _PREVIEW = 64 << 10
 _MAX_ENTRIES = 512
+_SPLIT_ARCHES = {"qwen2", "glm4", "deepseek2"}
 _MODEL_LAYER = "application/vnd.ollama.image.model"
 _TEXT_LAYERS = {
     "application/vnd.ollama.image." + name
@@ -59,13 +60,14 @@ def _children(directory: Path):
 
 
 def _header(path: Path, *, preview: bool) -> None:
-    """Check Qwen2 before hashing. Leave tensor and full split validation to read_model."""
+    """Check the split worker's metadata requirements before hashing model weights."""
     with path.open("rb") as file:
         reader = _Reader(io.BytesIO(file.read(_PREVIEW)) if preview else file)
         magic, version, tensors, fields = reader.unpack("4sIQQ")
         if magic != b"GGUF" or version != 3 or not 1 <= tensors <= 100_000 or fields > 10_000:
             raise ValueError("仅支持单文件 GGUF v3")
         arch = None
+        split_metadata = {}
         for _ in range(fields):
             key = reader.string(256)
             # Only inventory can skip the vocabulary. Model type may follow it.
@@ -78,10 +80,21 @@ def _header(path: Path, *, preview: bool) -> None:
                 raise ValueError("请选择完整的 GGUF 文本模型")
             if key == "split.count" and value not in (0, 1):
                 raise ValueError("请先合并 GGUF 分片")
-            if key == "qwen2.context_length" and (type(value) is not int or value < 2048):
-                raise ValueError("本机模型须支持至少 2048 个 token 的上下文")
-        if arch != "qwen2":
-            raise ValueError("仅支持 Qwen2 架构的单文件 GGUF v3 文本模型")
+            if key.endswith((".context_length", ".nextn_predict_layers", ".rope.dimension_sections")):
+                split_metadata[key] = value
+        if not isinstance(arch, str) or arch not in _SPLIT_ARCHES:
+            raise ValueError("分层推理仅支持 Qwen2、GLM-4 和 DeepSeek2 架构的单文件 GGUF v3 文本模型")
+        context = split_metadata.get(f"{arch}.context_length", 2048)
+        if type(context) is not int or context < 2048:
+            raise ValueError("本机模型须支持至少 2048 个 token 的上下文")
+        nextn = split_metadata.get(f"{arch}.nextn_predict_layers", 0)
+        if type(nextn) is not int or nextn != 0:
+            raise ValueError("分层推理需要不含额外 NextN 层的文本 GGUF")
+        sections = split_metadata.get(f"{arch}.rope.dimension_sections")
+        if isinstance(sections, list) and len(sections) >= 2 and all(
+            type(section) is int and section > 0 for section in sections[:2]
+        ):
+            raise ValueError("分层推理暂不支持使用多模态位置编码的 GGUF")
 
 
 def _file_size(path: Path) -> int:

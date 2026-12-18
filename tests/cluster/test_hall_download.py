@@ -25,6 +25,7 @@ def test_manifest_matches_packaged_guide():
 
 @pytest.fixture
 def job(tmp_path, monkeypatch):
+    monkeypatch.setattr(hd, "windows_geoid", lambda: None)
     parts = {name: f"data-{n}".encode() for n, (name, _, _) in enumerate(hd._PARTS)}
     merged = b"merged data"
     request = Mock(
@@ -140,6 +141,21 @@ def test_fast_progress_throttles_updates_and_preserves_rate_for_short_tail(
     assert 1 <= len(events[1:-1]) <= 2
     assert all(rate == 32 << 20 for _, _, rate in events[1:-1])
     assert events[-1] == (total, total, 32 << 20)
+
+
+def test_china_auto_falls_back_to_hf_mirror(job, monkeypatch):
+    monkeypatch.setattr(hd, "windows_geoid", lambda: 45)
+    job.request.side_effect = [httpx.Response(503)] + [
+        httpx.Response(200, content=body) for body in job.parts.values()
+    ]
+    assert job.start() == job.target
+    hosts = [call.args[0].url.host for call in job.request.call_args_list]
+    assert hosts == ["modelscope.cn", "hf-mirror.com", "hf-mirror.com", "hf-mirror.com"]
+    original = "https://huggingface.co/example/model"
+    modelscope = "https://modelscope.cn/models/example/model"
+    assert hd.source_page(original, modelscope, 45) == modelscope
+    assert hd.source_page(original, "", 45) == "https://hf-mirror.com/example/model"
+    assert hd.source_page(original, modelscope, 244) == original
 
 
 def test_fallback_then_reuse_existing_file_without_network_or_runtime(job):

@@ -21,7 +21,7 @@ def test_catalog_search_and_verified_identity(tmp_path):
     official = catalog.first
     assert "14B" in official.title
     assert catalog.visible(local=True) == []
-    assert catalog.visible(query=" qwen 14b ") == [official]
+    assert [item for item in catalog.visible(query=" qwen 14b ") if not item.preview] == [official]
     assert catalog.visible(query="nonsense") == []
     # A lookalike basename is not an identity. Keep two incompatible files separate.
     other = catalog.accept(model(tmp_path / official.filename))
@@ -77,6 +77,17 @@ async def test_download_caches_only_valid_catalog(tmp_path, monkeypatch):
     with pytest.raises(ValueError, match="HTTPS"):
         await hall_catalog.refresh_online(cache)
     assert hall_catalog.load_cached(cache) == (listing,)
+
+
+def test_older_online_preview_keeps_verified_glm_listing(tmp_path):
+    catalog = Catalog()
+    glm, = catalog.visible("glm-4")
+    local = catalog.accept(model(tmp_path / glm.filename, glm.digest))
+    old_preview = hall_catalog.Preview(glm.title, glm.scale, glm.url, "待验证")
+    catalog.apply_online((catalog.first.listing, old_preview))
+    assert catalog.visible("glm-4") == [local]
+    assert catalog.visible("glm-4", local=True) == [local]
+    assert "分层推理可用" in local.release_info
 
 
 def test_catalog_rejects_duplicate_entries_and_unsupported_version():

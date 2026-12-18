@@ -1,4 +1,4 @@
-"""A leased Qwen2 route with one local worker per contributor."""
+"""A leased split inference route with one local worker per contributor."""
 
 from __future__ import annotations
 
@@ -11,7 +11,7 @@ from dataclasses import dataclass
 from . import desktop_settings, hall_local, runtime, split_runtime
 from .paired import (
     BATCH, CONTEXT, JOB_SECONDS, MAX_ANSWER, MAX_JOBS, MAX_OUTPUT,
-    SESSION_SECONDS, _model_key, _prompt, _require, _Wire,
+    SESSION_SECONDS, _chat_prompt, _model_key, _prompt, _require, _Wire,
 )
 from .shard import Shard
 
@@ -316,10 +316,7 @@ class Route:
             self.state(b"B")
             self.emit("busy")
             await self._broadcast(b"B")
-            tokens = await self.worker.tokenize(
-                "<|im_start|>system\nYou are a helpful assistant.<|im_end|>\n"
-                f"<|im_start|>user\n{prompt}<|im_end|>\n<|im_start|>assistant\n"
-            )
+            tokens = await self.worker.tokenize(_chat_prompt(self.model, prompt))
             answer = None
             completion_tokens = 0
             if 0 < len(tokens) < CONTEXT:

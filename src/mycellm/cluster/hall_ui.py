@@ -372,7 +372,8 @@ class Hall:
             font=(FONT, -14),
         )
         self.combo.pack(side="left")
-        label(area, "自动模式先尝试 ModelScope，失败后切换到 Hugging Face。", 13, MUTED).pack(
+        order = " → ".join(hall_download.source_order(hall_download.windows_geoid()))
+        label(area, f"自动下载顺序：{order}。", 13, MUTED).pack(
             anchor="w", pady=(7, 15)
         )
         label(area, "保存位置", 14, INK, True).pack(anchor="w")
@@ -561,6 +562,9 @@ class Hall:
     def use(self):
         if self.share.job:
             self.navigate("share")
+            return
+        if self.selected.preview:
+            self.status.set(self.selected.release_info)
             return
         if self.page != "use" and (self.page == "downloads" or self.rows()):
             self.navigate("use")
@@ -777,15 +781,18 @@ class Hall:
         self.sha.configure(
             text=f"SHA-256    {digest[:10]}…{digest[-8:]}"
             if digest
-            else "加载本机文件后可查看 SHA-256"
+            else "" if item.preview else "加载本机文件后可查看 SHA-256"
         )
         self.copy.configure(state="normal" if digest else "disabled")
         self.use_button.configure(
             text="返回共享推理" if self.share.job else "使用模型",
-            state="disabled" if self.page == "use" or (self.share.job and self.page == "share") else "normal",
+            state="disabled"
+            if item.preview or self.page == "use" or (self.share.job and self.page == "share")
+            else "normal",
         )
         self.source_button.configure(
-            text="打开目录" if item.model else "下载模型" if item.automatic else "打开下载来源",
+            text="模型资料" if item.preview else
+            "打开目录" if item.model else "下载模型" if item.automatic else "打开下载来源",
             state="disabled"
             if self.share.job or (self.page == "downloads" and not item.model)
             else "normal",
@@ -814,7 +821,10 @@ class Hall:
         elif item.automatic:
             self.navigate("downloads")
         elif item.url:
-            webbrowser.open(item.url)
+            url = item.url if item.preview else hall_download.source_page(
+                item.url, item.modelscope, hall_download.windows_geoid()
+            )
+            webbrowser.open(url)
 
     def layer_count(self):
         if not self.gpu or not self.selected.model:
@@ -1020,7 +1030,8 @@ class Hall:
             self.catalog_btn.configure(state="normal")
             if ok:
                 self.catalog.apply_online(result)
-                if self.page != "downloads" and self.selected not in self.catalog.items:
+                if (self.page != "downloads"
+                        and self.selected not in (*self.catalog.items, *self.catalog.previews)):
                     self.selected = self.catalog.items[0]
                 self.catalog_message.set("在线模型目录已更新")
                 self._filter()
