@@ -10,6 +10,8 @@
 2. 选择同一份已校验的 GGUF，点击「开始共享」，在「在线节点」查看伙伴和可承担层数。以 Qwen2.5-14B-Instruct Q4_K_M 为例，各台合计需覆盖 48 层。
 3. 看到「联合试算通过」后即可提问。仅在可信测试环境使用，避免输入敏感信息。
 
+[CC Inference 结算原型](prototypes/cc-inference/README.md)包含原始提案、报价与结算演示和测试。原型保留独立的 [AGPL-3.0-only 许可证](prototypes/cc-inference/LICENSE)。
+
 下方保留上游 mycellm 项目的原始说明。
 
 ---
