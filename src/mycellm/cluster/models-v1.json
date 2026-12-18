@@ -50,6 +50,76 @@
       "filename": "Qwen2.5-72B-Instruct-Q4_K_M.gguf",
       "source": "Ollama",
       "url": "https://ollama.com/library/qwen2.5:72b-instruct-q4_K_M"
+    },
+    {
+      "title": "Stiles-Seymens Qwen2.5-7B Generalist",
+      "version": "Generalist · 2026",
+      "scale": "7B",
+      "quantization": "Q4_K_M",
+      "sha256": "c15c0214c686d8d5f07c91f2f6f8c445eb1c85c83bb45634610d435267b14f89",
+      "filename": "Stiles-Seymens_Qwen2.5-7B-trained-generalist_Q4_K_M.gguf",
+      "source": "Hugging Face · sseymens",
+      "url": "https://huggingface.co/sseymens/Stiles-Seymens-Qwen2.5-7B-Generalist-Q4KM-GGUF/blob/75fd34b776859726807a3fb29c753cdc42ac0cb5/Stiles-Seymens_Qwen2.5-7B-trained-generalist_Q4_K_M.gguf"
+    },
+    {
+      "title": "OpenReasoning-Nemotron-1.5B",
+      "version": "1.0 · 2025-07",
+      "scale": "1.5B",
+      "quantization": "Q4_K_M",
+      "sha256": "7c39e6fa1f335bec37e51404d104b47de0b80aafeaae534080aa8c2e11c71101",
+      "filename": "nvidia_OpenReasoning-Nemotron-1.5B-Q4_K_M.gguf",
+      "source": "Hugging Face · bartowski",
+      "url": "https://huggingface.co/bartowski/nvidia_OpenReasoning-Nemotron-1.5B-GGUF/blob/9b6c802caafdc99c2924ddb374c5a5995f0bb2f1/nvidia_OpenReasoning-Nemotron-1.5B-Q4_K_M.gguf"
+    },
+    {
+      "title": "OpenThinker3-7B",
+      "version": "OpenThinker3 · 2025-06",
+      "scale": "7B",
+      "quantization": "Q4_K_M",
+      "sha256": "73b8f44c3b11c3ec63e4c4ddbb262679c8f681511d84940c4c990814aa0bafc0",
+      "filename": "open-thoughts_OpenThinker3-7B-Q4_K_M.gguf",
+      "source": "Hugging Face · bartowski",
+      "url": "https://huggingface.co/bartowski/open-thoughts_OpenThinker3-7B-GGUF/blob/d746ad20afbf830b11fd71f8a05e1760f4a93895/open-thoughts_OpenThinker3-7B-Q4_K_M.gguf"
+    },
+    {
+      "title": "LLMOPT-Qwen2.5-14B",
+      "version": "LLMOPT · 2025-04",
+      "scale": "14B",
+      "quantization": "Q4_K_M",
+      "sha256": "df631cc37b4c022bc2deac085a18b06fba9e92a659295129bf880bd7d42ceac0",
+      "filename": "LLMOPT-Qwen2.5-14B.Q4_K_M.gguf",
+      "source": "Hugging Face · mradermacher",
+      "url": "https://huggingface.co/mradermacher/LLMOPT-Qwen2.5-14B-GGUF/blob/65e5e161f125f0f42d318473cb6a8bd0aa23e0db/LLMOPT-Qwen2.5-14B.Q4_K_M.gguf"
+    },
+    {
+      "title": "QwQ-32B",
+      "version": "QwQ · 2025-03",
+      "scale": "32B",
+      "quantization": "Q4_K_M",
+      "sha256": "524a6c9b91ec47b0b1279f6e06884111c74e822c56c919cfd7769227abed93cd",
+      "filename": "qwq-32b-q4_k_m.gguf",
+      "source": "Hugging Face · Qwen",
+      "url": "https://huggingface.co/Qwen/QwQ-32B-GGUF/blob/8728e66249190b78dee8404869827328527f6b3b/qwq-32b-q4_k_m.gguf"
+    },
+    {
+      "title": "Qwen2.5-Coder-7B-Instruct",
+      "version": "2.5 · 7B Coder Instruct",
+      "scale": "7B",
+      "quantization": "Q4_K_M",
+      "sha256": "1664fccab734674a50763490a8c6931b70e3f2f8ec10031b54806d30e5f956b6",
+      "filename": "Qwen2.5-Coder-7B-Instruct-Q4_K_M.gguf",
+      "source": "Hugging Face · bartowski",
+      "url": "https://huggingface.co/bartowski/Qwen2.5-Coder-7B-Instruct-GGUF/blob/1f629da0c8bed16b9e50cee91c70693650e66c35/Qwen2.5-Coder-7B-Instruct-Q4_K_M.gguf"
+    },
+    {
+      "title": "Qwen2.5-Coder-14B-Instruct",
+      "version": "2.5 · 14B Coder Instruct",
+      "scale": "14B",
+      "quantization": "Q4_K_M",
+      "sha256": "2946d28c9e1bb2bcae6d42e8678863a31775df6f740315c7d7e6d6b6411f5937",
+      "filename": "Qwen2.5-Coder-14B-Instruct-Q4_K_M.gguf",
+      "source": "Hugging Face · bartowski",
+      "url": "https://huggingface.co/bartowski/Qwen2.5-Coder-14B-Instruct-GGUF/blob/5b379ec4bf71bafecb5f9081ad28b19939128988/Qwen2.5-Coder-14B-Instruct-Q4_K_M.gguf"
     }
   ]
 }
